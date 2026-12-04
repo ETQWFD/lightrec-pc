@@ -45,7 +45,7 @@ static const CLSID CLSID_MMDeviceEnumerator_L =
 // ------------------------------------------------------------------ 常量
 
 static const wchar_t* APP_NAME = L"轻录";
-static const wchar_t* APP_VER = L"1.0.0";
+static const wchar_t* APP_VER = L"1.0.1";
 static const wchar_t* APP_AUTHOR = L"etc";
 
 #define WM_APP_STATUS (WM_APP + 1)
@@ -684,6 +684,70 @@ private:
         return name;
     }
 
+    // 取这一帧的鼠标指针状态与位图（必须在 ReleaseFrame 之前调用）
+    void UpdateCursor(const DXGI_OUTDUPL_FRAME_INFO& info) {
+        if (info.LastMouseUpdateTime.QuadPart != 0) {
+            cursorPos_ = info.PointerPosition.Position;
+            cursorVisible_ = info.PointerPosition.Visible != FALSE;
+        }
+        if (info.PointerShapeBufferSize == 0) return;
+        if (info.PointerShapeBufferSize > 4u * 1024u * 1024u) return;
+        UINT required = 0;
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO si = {};
+        cursorShape_.resize(info.PointerShapeBufferSize);
+        HRESULT hr = dup_->GetFramePointerShape((UINT) cursorShape_.size(), cursorShape_.data(),
+                                               &required, &si);
+        if (hr == DXGI_ERROR_MORE_DATA) {
+            cursorShape_.resize(required);
+            hr = dup_->GetFramePointerShape(required, cursorShape_.data(), &required, &si);
+        }
+        if (FAILED(hr)) { cursorValid_ = false; return; }
+        cursorInfo_ = si;
+        cursorValid_ = true;
+    }
+
+    // 把指针位图混合进 BGRA 画面（带裁剪，越界一律跳过）
+    void ComposeCursor(BYTE* dst, int pitch, int w, int h) {
+        if (!cursorVisible_ || !cursorValid_) return;
+        if (cursorInfo_.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR &&
+            cursorInfo_.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) return;  // 单色指针不处理
+        int cw = (int) cursorInfo_.Width, ch = (int) cursorInfo_.Height;
+        int cp = (int) (cursorInfo_.Pitch ? cursorInfo_.Pitch : (UINT) cw * 4);
+        if (cw <= 0 || ch <= 0 || cp < cw * 4) return;
+        if (cursorShape_.size() < (size_t) cp * ch) return;
+        int x0 = (int) cursorPos_.x, y0 = (int) cursorPos_.y;
+        for (int y = 0; y < ch; y++) {
+            int dy = y0 + y;
+            if (dy < 0 || dy >= h) continue;
+            BYTE* drow = dst + (size_t) dy * (size_t) pitch;
+            const BYTE* srow = cursorShape_.data() + (size_t) y * (size_t) cp;
+            for (int x = 0; x < cw; x++) {
+                int dx = x0 + x;
+                if (dx < 0 || dx >= w) continue;
+                const BYTE* s = srow + (size_t) x * 4;
+                BYTE* d = drow + (size_t) dx * 4;
+                BYTE sb = s[0], sg = s[1], sr = s[2], sa = s[3];
+                if (cursorInfo_.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+                    if (sa == 0) continue;
+                    d[0] = (BYTE) (d[0] ^ sb);
+                    d[1] = (BYTE) (d[1] ^ sg);
+                    d[2] = (BYTE) (d[2] ^ sr);
+                } else {
+                    if (sa == 0) continue;
+                    if (sa == 255) {
+                        d[0] = sb; d[1] = sg; d[2] = sr;
+                    } else {
+                        int a = sa;
+                        d[0] = (BYTE) ((sb * a + d[0] * (255 - a)) / 255);
+                        d[1] = (BYTE) ((sg * a + d[1] * (255 - a)) / 255);
+                        d[2] = (BYTE) ((sr * a + d[2] * (255 - a)) / 255);
+                    }
+                }
+                d[3] = 255;
+            }
+        }
+    }
+
     void VideoLoop() {
         LONGLONG frameHns = 10000000LL / fps_;
         LONGLONG nextTs = 0;
@@ -709,6 +773,7 @@ private:
                 tex->Release();
             }
             res->Release();
+            UpdateCursor(info);
             dup_->ReleaseFrame();
             if (paused_) continue;
 
@@ -722,6 +787,7 @@ private:
 
             D3D11_MAPPED_SUBRESOURCE map = {};
             if (FAILED(context_->Map(staging_, 0, D3D11_MAP_READ, 0, &map))) continue;
+            ComposeCursor((BYTE*) map.pData, (int) map.RowPitch, srcW_, srcH_);
             BgraToNv12((const BYTE*) map.pData, (int) map.RowPitch, srcW_, srcH_,
                        nv12_.data(), dstW_, dstH_);
             context_->Unmap(staging_, 0);
@@ -875,6 +941,13 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> paused_{false};
     std::atomic<long long> framesWritten_{0};
+
+    // 鼠标指针：DDA 只给独立位图，需要自己贴回画面
+    std::vector<BYTE> cursorShape_;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO cursorInfo_ = {};
+    bool cursorValid_ = false;
+    bool cursorVisible_ = false;
+    POINT cursorPos_ = {0, 0};
     std::mutex writeMutex_;
     std::thread videoThread_, audioThread_;
     LARGE_INTEGER t0_{}, freq_{}, pauseStart_{};
@@ -1030,7 +1103,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_status, WM_SETFONT, (WPARAM) g_font, TRUE);
 
             HWND hint = CreateWindowW(L"STATIC",
-                                      L"作者：etc  ·  版本 1.0.0  ·  快捷键 F9 开始/停止",
+                                      L"作者：etc  ·  版本 1.0.1  ·  快捷键 F9 开始/停止",
                                       WS_CHILD | WS_VISIBLE, 18, 284, 384, 20, hwnd, nullptr, nullptr,
                                       nullptr);
             SendMessageW(hint, WM_SETFONT, (WPARAM) g_font, TRUE);
@@ -1070,6 +1143,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_CTLCOLORSTATIC:
+            // 标签透明，跟白色窗口背景融为一体
+            SetBkMode((HDC) lp, TRANSPARENT);
+            SetTextColor((HDC) lp, RGB(32, 32, 32));
+            return (LRESULT) GetStockObject(WHITE_BRUSH);
         case WM_HOTKEY:
             if (wp == 1) {
                 if (g_recording) StopRecording();
