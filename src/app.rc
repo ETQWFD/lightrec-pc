@@ -1,0 +1,33 @@
+#include <winres.h>
+
+1 RT_MANIFEST "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "etc"
+            VALUE "FileDescription", "轻录 - 极简录屏"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "InternalName", "LightRecPC"
+            VALUE "LegalCopyright", "MIT License · 作者 etc"
+            VALUE "OriginalFilename", "LightRecPC.exe"
+            VALUE "ProductName", "轻录 LightRec for Windows"
+            VALUE "ProductVersion", "1.0.0"
+            VALUE "Comments", "Desktop Duplication + Media Foundation 硬件编码"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
