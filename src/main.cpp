@@ -1,7 +1,7 @@
-// 轻录 for Windows - 极简录屏
+// 轻录 for Windows - 像素风极简录屏
 // 作者：etc
-// 技术：Desktop Duplication API (DXGI 1.2) + Media Foundation 硬件编码 (H.264/AAC)
-// 零第三方依赖，成品仅几百 KB，内存占用低。
+// 技术：Desktop Duplication (DXGI 1.2) / GDI 双后端 + Media Foundation 硬件编码 (H.264/AAC)
+// 零第三方依赖，成品几百 KB，内存占用低。
 
 #define WIN32_LEAN_AND_MEAN
 #define WINVER 0x0A00
@@ -21,6 +21,7 @@
 #include <audioclient.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <dwmapi.h>
 
 #include <atomic>
 #include <mutex>
@@ -31,37 +32,39 @@
 #include <cmath>
 #include <cstdarg>
 
-
 // Media Foundation 属性键（mingw 头文件里缺失）
 static const GUID MF_READWRITE_ENABLE_HW_TRANSFORMS_L =
         {0xa634a91c, 0x822b, 0x41b9, {0xa4, 0x94, 0xbd, 0x4d, 0xe4, 0x64, 0x36, 0x12}};
 static const GUID MF_SINK_WRITER_DISABLE_THROTTLING_L =
         {0x08b845d8, 0x2b74, 0x4afe, {0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f}};
 
-// MMDeviceEnumerator 的 CLSID（避免依赖 INITAUDIO 符号）
+// MMDeviceEnumerator 的 CLSID
 static const CLSID CLSID_MMDeviceEnumerator_L =
         {0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
 
 // ------------------------------------------------------------------ 常量
 
 static const wchar_t* APP_NAME = L"轻录";
-static const wchar_t* APP_VER = L"1.0.1";
+static const wchar_t* APP_VER = L"1.1.0";
 static const wchar_t* APP_AUTHOR = L"etc";
 
-#define WM_APP_STATUS (WM_APP + 1)
-
-enum {
-    IDC_START = 1001,
-    IDC_STOP,
-    IDC_QUALITY,
-    IDC_SYS,
-    IDC_MIC,
-    IDC_PAUSE,
-    IDC_OPEN,
-    IDC_STATUS,
-    IDC_HINT,
-    IDC_TIMER
-};
+// 像素风调色板
+#define C_BG        RGB(16, 14, 25)
+#define C_BG_DOT    RGB(25, 22, 40)
+#define C_PANEL     RGB(33, 30, 53)
+#define C_PANEL_2   RGB(42, 38, 67)
+#define C_HI        RGB(70, 64, 104)
+#define C_LO        RGB(8, 7, 14)
+#define C_TEXT      RGB(235, 233, 248)
+#define C_DIM       RGB(140, 135, 178)
+#define C_RED       RGB(224, 56, 78)
+#define C_RED_HI    RGB(255, 110, 128)
+#define C_RED_LO    RGB(140, 28, 44)
+#define C_MINT      RGB(76, 226, 194)
+#define C_MINT_HI   RGB(140, 255, 226)
+#define C_MINT_LO   RGB(26, 116, 100)
+#define C_YELLOW    RGB(255, 209, 102)
+#define C_BLUE      RGB(116, 132, 255)
 
 // 画质档位：宽, 高(0=原画), 帧率
 struct QualityPreset {
@@ -69,14 +72,14 @@ struct QualityPreset {
     int w, h, fps;
 };
 static const QualityPreset kQualities[] = {
-        {L"原画 · 60 帧（最清晰，体积最大）", 0, 0, 60},
-        {L"原画 · 30 帧（推荐）", 0, 0, 30},
-        {L"1080P · 30 帧", 1920, 1080, 30},
-        {L"720P · 30 帧（最省空间）", 1280, 720, 30},
+        {L"原画 60", 0, 0, 60},
+        {L"原画 30", 0, 0, 30},
+        {L"1080P", 1920, 1080, 30},
+        {L"720P", 1280, 720, 30},
 };
 static const int kQualityCount = 4;
 
-// ------------------------------------------------------------------ 日志
+// ------------------------------------------------------------------ 基础工具
 
 static std::wstring ExeDir() {
     wchar_t buf[MAX_PATH];
@@ -106,13 +109,16 @@ static std::wstring HrText(HRESULT hr) {
     return buf;
 }
 
+static int g_dpi = 96;
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
 // ------------------------------------------------------------------ BGRA -> NV12
 
 static inline int Clamp255(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
 
 static void BgraToNv12(const BYTE* src, int srcPitch, int sw, int sh,
                        BYTE* dst, int dw, int dh) {
-    if (dw <= 0 || dh <= 0) return;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
     BYTE* yPlane = dst;
     BYTE* uvPlane = dst + (size_t) dw * dh;
 
@@ -146,7 +152,6 @@ static void BgraToNv12(const BYTE* src, int srcPitch, int sw, int sh,
         return;
     }
 
-    // 缩放（最近邻 + 2x2 抽平均，速度优先）
     for (int y = 0; y < dh; y++) {
         int sy = (int) ((long long) y * sh / dh);
         const BYTE* s = src + (size_t) sy * srcPitch;
@@ -173,6 +178,55 @@ static void BgraToNv12(const BYTE* src, int srcPitch, int sw, int sh,
     }
 }
 
+// ------------------------------------------------------------------ 显示器枚举
+
+struct MonitorInfo {
+    RECT rc;
+    std::wstring name;
+    bool primary;
+};
+
+static BOOL CALLBACK MonitorEnumProc(HMONITOR hm, HDC, LPRECT, LPARAM param) {
+    std::vector<MonitorInfo>* out = (std::vector<MonitorInfo>*) param;
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hm, &mi)) {
+        MonitorInfo info;
+        info.rc = mi.rcMonitor;
+        info.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        wchar_t buf[128];
+        int w = mi.rcMonitor.right - mi.rcMonitor.left;
+        int h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        swprintf(buf, 128, L"屏幕 %d · %dx%d", (int) out->size() + 1, w, h);
+        info.name = buf;
+        out->push_back(info);
+    }
+    return TRUE;
+}
+
+static std::vector<MonitorInfo> EnumMonitors() {
+    std::vector<MonitorInfo> list;
+    EnumDisplayMonitors(nullptr, nullptr, MonitorEnumProc, (LPARAM) &list);
+    if (list.empty()) {
+        MonitorInfo info;
+        info.rc.left = 0;
+        info.rc.top = 0;
+        info.rc.right = GetSystemMetrics(SM_CXSCREEN);
+        info.rc.bottom = GetSystemMetrics(SM_CYSCREEN);
+        info.name = L"主屏幕";
+        info.primary = true;
+        list.push_back(info);
+    }
+    // 主屏排前面
+    for (size_t i = 0; i < list.size(); i++) {
+        if (list[i].primary && i != 0) {
+            std::swap(list[0], list[i]);
+            break;
+        }
+    }
+    return list;
+}
+
 // ------------------------------------------------------------------ 录音（WASAPI）
 
 struct SampleFmt {
@@ -193,7 +247,6 @@ static SampleFmt ParseFormat(const WAVEFORMATEX* wf) {
         f.isFloat = true;
     } else if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
         const WAVEFORMATEXTENSIBLE* ext = (const WAVEFORMATEXTENSIBLE*) wf;
-        // SubFormat 的 Data1 就对应 wFormatTag 的值
         if (ext->SubFormat.Data1 == WAVE_FORMAT_IEEE_FLOAT) f.isFloat = true;
         else if (ext->SubFormat.Data1 != WAVE_FORMAT_PCM) return f;
     } else if (wf->wFormatTag != WAVE_FORMAT_PCM) {
@@ -204,7 +257,6 @@ static SampleFmt ParseFormat(const WAVEFORMATEX* wf) {
     return f;
 }
 
-// 一个采集端点（系统声音回环 或 麦克风）
 class AudioEndpoint {
 public:
     bool Open(bool loopback) {
@@ -227,9 +279,7 @@ public:
         }
         DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-        // 100ms 缓冲，够稳又不占内存
         hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1000000, 0, wf, nullptr);
-        int blockAlign = wf->nBlockAlign;
         CoTaskMemFree(wf);
         if (FAILED(hr)) return false;
 
@@ -241,7 +291,6 @@ public:
         return true;
     }
 
-    // 拉取并重采样到 48k 立体声 16bit，写入 out
     void Pump(std::vector<short>& out) {
         if (!cap_) return;
         UINT32 packet = 0;
@@ -268,7 +317,6 @@ public:
         if (event_) CloseHandle(event_);
     }
 
-    HANDLE Event() const { return event_; }
     int Channels() const { return fmt_.channels; }
     int Rate() const { return fmt_.rate; }
 
@@ -289,7 +337,6 @@ private:
         }
     }
 
-    // 线性插值重采样到 48000，双声道
     void FlushTo(std::vector<short>& out) {
         if (raw_.empty()) return;
         int ch = fmt_.channels;
@@ -336,53 +383,69 @@ private:
 
 // ------------------------------------------------------------------ 录制核心
 
+enum Backend { BACKEND_NONE, BACKEND_DDA, BACKEND_GDI };
+
 class Recorder {
 public:
     ~Recorder() { Stop(); }
 
-    bool Start(int qWidth, int qHeight, int qFps, bool sysAudio, bool micAudio,
-               std::wstring& err) {
+    bool Start(const RECT& mon, int qWidth, int qHeight, int qFps,
+               bool sysAudio, bool micAudio, std::wstring& err) {
         err.clear();
-        Stop();   // 清掉上一次可能残留的状态
-        if (!InitMF(err)) return false;
-        if (!InitD3D(err)) return false;
-        if (!OpenDuplication(err)) return false;
-
-        // 目标尺寸
-        int dw = qWidth > 0 ? qWidth : srcW_;
-        int dh;
-        if (qWidth > 0) {
-            // 按屏幕比例算高度，竖屏 / 带鱼屏不会拉变形
-            dh = (int) ((long long) qWidth * srcH_ / (srcW_ > 0 ? srcW_ : 1));
+        Stop();
+        // ---------- 采集后端 ----------
+        capRect_ = mon;
+        WCHAR* e = nullptr;
+        WCHAR* e2 = nullptr;
+        IDXGIOutputDuplication* dup = nullptr;
+        if (InitDDA(mon, dup, e)) {
+            backend_ = BACKEND_DDA;
+            dup_ = dup;
         } else {
-            dh = srcH_;
+            std::wstring w(e ? e : L"");
+            Log(L"dda 不可用: %ls", w.c_str());
+            if (!InitGDI(mon,e2)) {
+                err = e2 ? e2 : L"无法截取屏幕";
+                return false;
+            }
+            backend_ = BACKEND_GDI;
+            note_ = L"桌面复制不可用，已切兼容模式";
         }
+        (void) e;
+
+        // ---------- 目标尺寸 ----------
+        int dw = qWidth > 0 ? qWidth : srcW_;
+        int dh = qWidth > 0 ? (int) ((long long) qWidth * srcH_ / (srcW_ > 0 ? srcW_ : 1)) : srcH_;
         dw &= ~1;
         dh &= ~1;
         if (dw <= 0 || dh <= 0) {
             err = L"屏幕尺寸异常";
+            Stop();
             return false;
         }
         dstW_ = dw;
         dstH_ = dh;
         fps_ = qFps > 0 ? qFps : 30;
 
-        if (!CreateStaging(err)) return false;
-
         nv12Size_ = (size_t) dstW_ * dstH_ * 3 / 2;
         nv12_.resize(nv12Size_);
 
-        if (!OpenOutput(sysAudio, micAudio, err)) return false;
+        if (!OpenOutput(sysAudio, micAudio, err)) {
+            Log(L"open output failed: %ls", err.c_str());
+            Stop();
+            return false;
+        }
 
         QueryPerformanceFrequency(&freq_);
         QueryPerformanceCounter(&t0_);
+        t0Start_ = t0_;
         lastVideoTs_ = -1;
+        firstVideoTs_ = -1;
+        framesWritten_ = 0;
 
         running_ = true;
         videoThread_ = std::thread(&Recorder::VideoLoop, this);
-        if (audioOn_) {
-            audioThread_ = std::thread(&Recorder::AudioLoop, this);
-        }
+        if (audioOn_) audioThread_ = std::thread(&Recorder::AudioLoop, this);
         return true;
     }
 
@@ -395,115 +458,182 @@ public:
             paused_ = true;
         } else {
             LONGLONG delta = now.QuadPart - pauseStart_.QuadPart;
-            t0_.QuadPart += delta;
-            audioSkipHns_ += delta * 10000000LL / freq_.QuadPart;
+            t0_.QuadPart += delta;   // 暂停时间直接从时间轴里扣掉，音画都不会错位
             paused_ = false;
         }
     }
 
     bool Paused() const { return paused_; }
+    bool Running() const { return running_; }
 
     void Stop() {
-        bool wasRunning = running_.exchange(false);
+        running_ = false;
         if (videoThread_.joinable()) videoThread_.join();
         if (audioThread_.joinable()) audioThread_.join();
+        // 最后一帧补到当前时刻，避免视频比实际录制短
+        if (writer_ && !nv12_.empty() && lastVideoTs_ >= 0 && freq_.QuadPart > 0) {
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            LONGLONG ts = (now.QuadPart - t0_.QuadPart) * 10000000LL / freq_.QuadPart;
+            if (ts > lastVideoTs_) {
+                WriteSample(videoStream_, nv12_.data(), (DWORD) nv12Size_, ts,
+                            10000000LL / (fps_ > 0 ? fps_ : 30));
+                lastVideoTs_ = ts;
+            }
+        }
         if (writer_) {
             writer_->Finalize();
+            writer_->Release();
+            writer_ = nullptr;
         }
         Cleanup();
         framesWritten_ = 0;
-        (void) wasRunning;
+        paused_ = false;
     }
 
-    bool Running() const { return running_; }
+    bool HasAudio() const { return audioOn_; }
     int OutputWidth() const { return dstW_; }
     int OutputHeight() const { return dstH_; }
     long long FramesWritten() const { return framesWritten_; }
-
     std::wstring OutputPath() const { return outPath_; }
+    std::wstring Note() const { return note_; }
+    bool IsGDI() const { return backend_ == BACKEND_GDI; }
+
+    double ElapsedSeconds() const {
+        if (!running_) return 0;
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        LONGLONG d = now.QuadPart - t0_.QuadPart;
+        if (d < 0) return 0;
+        return (double) d / (double) freq_.QuadPart;
+    }
+
+    long long FileBytes() const {
+        if (outPath_.empty()) return 0;
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (!GetFileAttributesExW(outPath_.c_str(), GetFileExInfoStandard, &fad)) return 0;
+        return ((long long) fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    }
+
+    // 单帧抓图，用于自检（--snap）
+    bool SnapOnce(const RECT& mon, const std::wstring& bmpPath, std::wstring& err) {
+        err.clear();
+        capRect_ = mon;
+        WCHAR* e = nullptr;
+        WCHAR* e2 = nullptr;
+        IDXGIOutputDuplication* dup = nullptr;
+        if (InitDDA(mon, dup, e)) {
+            backend_ = BACKEND_DDA;
+            dup_ = dup;
+        } else if (InitGDI(mon, e2)) {
+            backend_ = BACKEND_GDI;
+        } else {
+            err = L"截屏初始化失败";
+            return false;
+        }
+        bool ok = false;
+        for (int i = 0; i < 40; i++) {
+            if (!GrabFrame(200)) { Sleep(50); continue; }
+            ok = WriteBmp(framePtr_, framePitch_, srcW_, srcH_, bmpPath);
+            ReleaseFrameBuffer();
+            break;
+        }
+        Cleanup();
+        if (!ok) err = L"抓不到画面";
+        return ok;
+    }
 
 private:
-    bool InitMF(std::wstring& err) {
-        HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-        if (FAILED(hr)) {
-            err = L"Media Foundation 初始化失败 " + HrText(hr);
-            return false;
+    // ---------------- 初始化 ----------------
+    bool InitDDA(const RECT& mon, IDXGIOutputDuplication*& outDup, WCHAR*& errMsg) {
+        errMsg = nullptr;
+        static const wchar_t* kErr = L"";
+        (void) kErr;
+        if (!device_) {
+            D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
+                                          D3D_FEATURE_LEVEL_10_0};
+            HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                           D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 3,
+                                           D3D11_SDK_VERSION, &device_, nullptr, &context_);
+            if (FAILED(hr)) {
+                errMsg = (WCHAR*) L"创建 D3D11 设备失败";
+                return false;
+            }
         }
-        mfStarted_ = true;
-        return true;
-    }
-
-    bool InitD3D(std::wstring& err) {
-        D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
-                                      D3D_FEATURE_LEVEL_10_0};
-        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-                                       levels, 3, D3D11_SDK_VERSION, &device_, nullptr, &context_);
-        if (FAILED(hr)) {
-            err = L"创建 D3D11 设备失败（显卡不支持？）" + HrText(hr);
-            return false;
-        }
-        return true;
-    }
-
-    bool OpenDuplication(std::wstring& err) {
         IDXGIDevice* dxgiDev = nullptr;
-        HRESULT hr = device_->QueryInterface(__uuidof(IDXGIDevice), (void**) &dxgiDev);
-        if (FAILED(hr)) {
-            err = L"获取 DXGI 设备失败";
+        if (FAILED(device_->QueryInterface(__uuidof(IDXGIDevice), (void**) &dxgiDev))) {
+            errMsg = (WCHAR*) L"获取 DXGI 设备失败";
             return false;
         }
         IDXGIAdapter* adapter = nullptr;
         dxgiDev->GetAdapter(&adapter);
         dxgiDev->Release();
-        // 找桌面坐标包含 (0,0) 的那块屏（主屏），多显示器时不会录错屏
-        IDXGIOutput* output = nullptr;
+        if (!adapter) {
+            errMsg = (WCHAR*) L"没有可用显卡适配器";
+            return false;
+        }
+
+        IDXGIOutput* target = nullptr;
+        DXGI_OUTPUT_DESC targetDesc = {};
         for (UINT i = 0; ; i++) {
             IDXGIOutput* o = nullptr;
-            if (adapter->EnumOutputs(i, &o) != S_OK || o == nullptr) break;
+            if (adapter->EnumOutputs(i, &o) != S_OK || !o) break;
             DXGI_OUTPUT_DESC od;
             if (SUCCEEDED(o->GetDesc(&od))) {
-                RECT r = od.DesktopCoordinates;
-                if (r.left <= 0 && r.top <= 0 && r.right > 0 && r.bottom > 0) {
-                    output = o;
+                if (od.DesktopCoordinates.left == mon.left && od.DesktopCoordinates.top == mon.top) {
+                    target = o;
+                    targetDesc = od;
                     break;
                 }
             }
             o->Release();
         }
         adapter->Release();
-        if (output == nullptr) {
-            err = L"找不到主显示器";
+        if (!target) {
+            errMsg = (WCHAR*) L"显卡没有输出这块屏幕";
             return false;
         }
         IDXGIOutput1* output1 = nullptr;
-        hr = output->QueryInterface(__uuidof(IDXGIOutput1), (void**) &output1);
-        output->Release();
-        if (FAILED(hr)) {
-            err = L"系统版本过低（需要 Windows 8 以上）";
+        HRESULT hr = target->QueryInterface(__uuidof(IDXGIOutput1), (void**) &output1);
+        target->Release();
+        if (FAILED(hr) || !output1) {
+            errMsg = (WCHAR*) L"系统版本过低（需要 Windows 8 以上）";
             return false;
         }
-        hr = output1->DuplicateOutput(device_, &dup_);
+        hr = output1->DuplicateOutput(device_, &outDup);
         output1->Release();
         if (FAILED(hr)) {
-            if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
-                err = L"录屏被占用：已经有别的程序在录制这块屏幕，或处于安全桌面";
-            } else if (hr == E_NOTIMPL) {
-                err = L"当前环境不支持桌面复制（部分虚拟机 / 远程桌面 / 旧显卡驱动）";
-            } else {
-                err = L"无法截取屏幕 " + HrText(hr);
-            }
+            if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)
+                errMsg = (WCHAR*) L"屏幕被占用（已有别的录制程序）";
+            else if (hr == E_NOTIMPL || hr == DXGI_ERROR_UNSUPPORTED)
+                errMsg = (WCHAR*) L"当前环境不支持桌面复制（虚拟机 / 远程桌面 / 旧驱动）";
+            else
+                errMsg = (WCHAR*) L"桌面复制失败";
             return false;
         }
         DXGI_OUTDUPL_DESC desc;
-        dup_->GetDesc(&desc);
+        outDup->GetDesc(&desc);
         srcW_ = desc.ModeDesc.Width;
         srcH_ = desc.ModeDesc.Height;
-        srcFmt_ = desc.ModeDesc.Format;
+        if (srcW_ <= 0 || srcH_ <= 0) {
+            srcW_ = mon.right - mon.left;
+            srcH_ = mon.bottom - mon.top;
+        }
+        if (!CreateStaging()) {
+            outDup->Release();
+            outDup = nullptr;
+            errMsg = (WCHAR*) L"创建暂存纹理失败";
+            return false;
+        }
+        (void) targetDesc;
         return true;
     }
 
-    bool CreateStaging(std::wstring& err) {
+    bool CreateStaging() {
+        if (staging_) {
+            staging_->Release();
+            staging_ = nullptr;
+        }
         D3D11_TEXTURE2D_DESC d = {};
         d.Width = srcW_;
         d.Height = srcH_;
@@ -513,19 +643,59 @@ private:
         d.SampleDesc.Count = 1;
         d.Usage = D3D11_USAGE_STAGING;
         d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        HRESULT hr = device_->CreateTexture2D(&d, nullptr, &staging_);
-        if (FAILED(hr)) {
-            err = L"创建暂存纹理失败 " + HrText(hr);
+        return SUCCEEDED(device_->CreateTexture2D(&d, nullptr, &staging_));
+    }
+
+    bool InitGDI(const RECT& mon, WCHAR*& errMsg) {
+        errMsg = nullptr;
+        capRect_ = mon;
+        srcW_ = mon.right - mon.left;
+        srcH_ = mon.bottom - mon.top;
+        if (srcW_ <= 0 || srcH_ <= 0) {
+            errMsg = (WCHAR*) L"屏幕区域无效";
             return false;
         }
+        screenDc_ = GetDC(nullptr);
+        if (!screenDc_) {
+            errMsg = (WCHAR*) L"无法获取屏幕句柄";
+            return false;
+        }
+        memDc_ = CreateCompatibleDC(screenDc_);
+        if (!memDc_) {
+            errMsg = (WCHAR*) L"创建内存 DC 失败";
+            return false;
+        }
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = srcW_;
+        bmi.bmiHeader.biHeight = -srcH_;   // 负值 = 自上而下
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        dib_ = CreateDIBSection(screenDc_, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dib_ || !bits) {
+            errMsg = (WCHAR*) L"创建位图失败";
+            return false;
+        }
+        oldBmp_ = (HBITMAP) SelectObject(memDc_, dib_);
+        dibBits_ = (BYTE*) bits;
         return true;
     }
 
+    // ---------------- 编码输出 ----------------
     bool OpenOutput(bool sysAudio, bool micAudio, std::wstring& err) {
         outPath_ = MakeOutputPath();
         if (TryOpenOutput(true, sysAudio, micAudio, err)) return true;
-        Log(L"hw encoder path failed (%s), retry software", err.c_str());
+        Log(L"hw encoder failed (%ls), retry software", err.c_str());
+        ResetOutput();
+        std::wstring err2;
+        if (TryOpenOutput(false, sysAudio, micAudio, err2)) return true;
+        if (!err2.empty()) err = err2;
+        return false;
+    }
 
+    void ResetOutput() {
         delete loop_;
         loop_ = nullptr;
         delete mic_;
@@ -536,37 +706,30 @@ private:
         audioStream_ = 0;
         pending_.clear();
         DeleteFileW(outPath_.c_str());
-
-        std::wstring err2;
-        if (TryOpenOutput(false, sysAudio, micAudio, err2)) return true;
-        if (!err2.empty()) err = err2;
-        return false;
     }
 
     bool TryOpenOutput(bool hw, bool sysAudio, bool micAudio, std::wstring& err) {
         IMFAttributes* attrs = nullptr;
-        if (FAILED(MFCreateAttributes(&attrs, 4)) || attrs == nullptr) {
+        if (FAILED(MFCreateAttributes(&attrs, 4)) || !attrs) {
             err = L"Media Foundation 不可用";
             return false;
         }
-        // 这两个属性必须在创建 SinkWriter 之前设置
         attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING_L, TRUE);
         if (hw) attrs->SetUINT32(MF_READWRITE_ENABLE_HW_TRANSFORMS_L, TRUE);
 
         IMFSinkWriter* writer = nullptr;
         HRESULT hr = MFCreateSinkWriterFromURL(outPath_.c_str(), nullptr, attrs, &writer);
+        attrs->Release();
         if (FAILED(hr)) {
-            attrs->Release();
-            err = L"无法创建输出文件：" + outPath_ + L"（目录不可写？）";
+            err = L"创建编码器失败（显卡无 H.264 硬件编码，且系统缺少软件编码器）";
             return false;
         }
 
-        // 视频输出类型
         IMFMediaType* outType = nullptr;
         MFCreateMediaType(&outType);
         outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        int bitrate = dstW_ * dstH_ * fps_ * 6 / 100;   // 约 0.06 bit/像素/帧
+        int bitrate = dstW_ * dstH_ * fps_ * 6 / 100;
         if (bitrate < 1500000) bitrate = 1500000;
         if (bitrate > 40000000) bitrate = 40000000;
         outType->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
@@ -578,8 +741,7 @@ private:
         outType->Release();
         if (FAILED(hr)) {
             writer->Release();
-            attrs->Release();
-            err = L"创建视频流失败（显卡不支持 H.264 编码）" + HrText(hr);
+            err = L"显卡不支持 H.264 编码（" + HrText(hr) + L"）";
             return false;
         }
 
@@ -595,12 +757,10 @@ private:
         inType->Release();
         if (FAILED(hr)) {
             writer->Release();
-            attrs->Release();
             err = L"设置视频输入格式失败 " + HrText(hr);
             return false;
         }
 
-        // 音频
         bool wantAudio = sysAudio || micAudio;
         if (wantAudio) {
             if (sysAudio) {
@@ -643,9 +803,7 @@ private:
                 aIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48000 * 4);
                 ahr = writer->SetInputMediaType(audioStream_, aIn, nullptr);
                 aIn->Release();
-                if (SUCCEEDED(ahr)) {
-                    audioOk_ = true;
-                }
+                if (SUCCEEDED(ahr)) audioOk_ = true;
             }
             if (!audioOk_) {
                 audioOn_ = false;
@@ -656,14 +814,12 @@ private:
         hr = writer->BeginWriting();
         if (FAILED(hr)) {
             writer->Release();
-            attrs->Release();
             err = L"启动编码失败 " + HrText(hr);
             return false;
         }
         writer_ = writer;
-        attrs->Release();
-        Log(L"start %dx%d@%d bitrate=%d audio=%d file=%s", dstW_, dstH_, fps_, bitrate,
-            audioOn_ ? 1 : 0, outPath_.c_str());
+        Log(L"start %dx%d@%d bitrate=%d audio=%d gdi=%d file=%ls", dstW_, dstH_, fps_, bitrate,
+            audioOn_ ? 1 : 0, backend_ == BACKEND_GDI ? 1 : 0, outPath_.c_str());
         return true;
     }
 
@@ -679,12 +835,151 @@ private:
         SYSTEMTIME st;
         GetLocalTime(&st);
         wchar_t name[MAX_PATH];
-        swprintf(name, MAX_PATH, L"%s\\LightRec_%04d%02d%02d_%02d%02d%02d.mp4", base.c_str(),
+        swprintf(name, MAX_PATH, L"%ls\\LightRec_%04d%02d%02d_%02d%02d%02d.mp4", base.c_str(),
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         return name;
     }
 
-    // 取这一帧的鼠标指针状态与位图（必须在 ReleaseFrame 之前调用）
+    // ---------------- 抓帧 ----------------
+    bool GrabFrame(int timeoutMs) {
+        if (backend_ == BACKEND_DDA) {
+            DXGI_OUTDUPL_FRAME_INFO info = {};
+            IDXGIResource* res = nullptr;
+            HRESULT hr = dup_->AcquireNextFrame((DWORD) timeoutMs, &info, &res);
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
+            if (hr == DXGI_ERROR_ACCESS_LOST) {
+                RecoverDDA();
+                return false;
+            }
+            if (FAILED(hr)) {
+                Log(L"AcquireNextFrame failed %ls", HrText(hr).c_str());
+                return false;
+            }
+            ID3D11Texture2D* tex = nullptr;
+            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**) &tex))) {
+                context_->CopyResource(staging_, tex);
+                tex->Release();
+            }
+            res->Release();
+            UpdateCursor(info);
+            dup_->ReleaseFrame();
+
+            D3D11_MAPPED_SUBRESOURCE map = {};
+            if (FAILED(context_->Map(staging_, 0, D3D11_MAP_READ, 0, &map))) return false;
+            framePtr_ = (BYTE*) map.pData;
+            framePitch_ = (int) map.RowPitch;
+            mapped_ = true;
+            ComposeCursor(framePtr_, framePitch_, srcW_, srcH_);
+            return true;
+        }
+
+        if (backend_ == BACKEND_GDI) {
+            if (!screenDc_ || !memDc_) return false;
+            if (!BitBlt(memDc_, 0, 0, srcW_, srcH_, screenDc_, capRect_.left, capRect_.top,
+                        SRCCOPY | CAPTUREBLT)) {
+                return false;
+            }
+            DrawCursorGDI();
+            framePtr_ = dibBits_;
+            framePitch_ = srcW_ * 4;
+            return true;
+        }
+        return false;
+    }
+
+    void ReleaseFrameBuffer() {
+        if (mapped_) {
+            context_->Unmap(staging_, 0);
+            mapped_ = false;
+        }
+        framePtr_ = nullptr;
+    }
+
+    void DrawCursorGDI() {
+        CURSORINFO ci = {};
+        ci.cbSize = sizeof(ci);
+        if (!GetCursorInfo(&ci)) return;
+        if (!(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+        ICONINFO ii = {};
+        if (!GetIconInfo(ci.hCursor, &ii)) return;
+        int x = ci.ptScreenPos.x - capRect_.left - (int) ii.xHotspot;
+        int y = ci.ptScreenPos.y - capRect_.top - (int) ii.yHotspot;
+        DrawIconEx(memDc_, x, y, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    }
+
+    // 桌面复制断流（改分辨率 / UAC / 锁屏）后自动重连，同一次录制不中断
+    void RecoverDDA() {
+        if (!dup_) return;
+        Log(L"dda access lost, recovering");
+        dup_->Release();
+        dup_ = nullptr;
+        for (int i = 0; i < 20 && running_; i++) {
+            Sleep(150);
+            IDXGIDevice* dxgiDev = nullptr;
+            if (FAILED(device_->QueryInterface(__uuidof(IDXGIDevice), (void**) &dxgiDev))) continue;
+            IDXGIAdapter* adapter = nullptr;
+            dxgiDev->GetAdapter(&adapter);
+            dxgiDev->Release();
+            if (!adapter) continue;
+            IDXGIOutput* target = nullptr;
+            for (UINT k = 0; ; k++) {
+                IDXGIOutput* o = nullptr;
+                if (adapter->EnumOutputs(k, &o) != S_OK || !o) break;
+                DXGI_OUTPUT_DESC od;
+                if (SUCCEEDED(o->GetDesc(&od)) && od.DesktopCoordinates.left == capRect_.left &&
+                    od.DesktopCoordinates.top == capRect_.top) {
+                    target = o;
+                    break;
+                }
+                o->Release();
+            }
+            adapter->Release();
+            if (!target) continue;
+            IDXGIOutput1* output1 = nullptr;
+            HRESULT hr = target->QueryInterface(__uuidof(IDXGIOutput1), (void**) &output1);
+            target->Release();
+            if (FAILED(hr)) continue;
+            IDXGIOutputDuplication* dup = nullptr;
+            hr = output1->DuplicateOutput(device_, &dup);
+            output1->Release();
+            if (FAILED(hr)) continue;
+            DXGI_OUTDUPL_DESC desc;
+            dup->GetDesc(&desc);
+            int nw = desc.ModeDesc.Width, nh = desc.ModeDesc.Height;
+            if (nw > 0 && nh > 0 && (nw != srcW_ || nh != srcH_)) {
+                srcW_ = nw;
+                srcH_ = nh;
+                if (!CreateStaging()) {
+                    dup->Release();
+                    continue;
+                }
+            }
+            dup_ = dup;
+            Log(L"dda recovered %dx%d", srcW_, srcH_);
+            return;
+        }
+        Log(L"dda recovery failed");
+    }
+
+    // 画面全黑检测：部分播放器走硬件叠加层，桌面复制拿到的是黑屏
+    bool FrameLooksBlack() {
+        if (!framePtr_) return false;
+        int stepX = 37, stepY = 23;
+        int bright = 0, total = 0;
+        for (int y = 0; y < srcH_; y += stepY) {
+            const BYTE* row = framePtr_ + (size_t) y * framePitch_;
+            for (int x = 0; x < srcW_; x += stepX) {
+                const BYTE* p = row + (size_t) x * 4;
+                if (p[0] > 10 || p[1] > 10 || p[2] > 10) bright++;
+                total++;
+            }
+        }
+        return total > 0 && (bright * 100 / total) < 2;
+    }
+
+    // ---------------- 光标（桌面复制给的是独立位图） ----------------
     void UpdateCursor(const DXGI_OUTDUPL_FRAME_INFO& info) {
         if (info.LastMouseUpdateTime.QuadPart != 0) {
             cursorPos_ = info.PointerPosition.Position;
@@ -701,21 +996,25 @@ private:
             cursorShape_.resize(required);
             hr = dup_->GetFramePointerShape(required, cursorShape_.data(), &required, &si);
         }
-        if (FAILED(hr)) { cursorValid_ = false; return; }
+        if (FAILED(hr)) {
+            cursorValid_ = false;
+            return;
+        }
         cursorInfo_ = si;
         cursorValid_ = true;
     }
 
-    // 把指针位图混合进 BGRA 画面（带裁剪，越界一律跳过）
     void ComposeCursor(BYTE* dst, int pitch, int w, int h) {
         if (!cursorVisible_ || !cursorValid_) return;
         if (cursorInfo_.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR &&
-            cursorInfo_.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) return;  // 单色指针不处理
+            cursorInfo_.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) return;
         int cw = (int) cursorInfo_.Width, ch = (int) cursorInfo_.Height;
         int cp = (int) (cursorInfo_.Pitch ? cursorInfo_.Pitch : (UINT) cw * 4);
         if (cw <= 0 || ch <= 0 || cp < cw * 4) return;
         if (cursorShape_.size() < (size_t) cp * ch) return;
-        int x0 = (int) cursorPos_.x, y0 = (int) cursorPos_.y;
+        // 指针坐标是虚拟桌面坐标，减去这块屏的左上角
+        int x0 = (int) cursorPos_.x - capRect_.left;
+        int y0 = (int) cursorPos_.y - capRect_.top;
         for (int y = 0; y < ch; y++) {
             int dy = y0 + y;
             if (dy < 0 || dy >= h) continue;
@@ -735,7 +1034,9 @@ private:
                 } else {
                     if (sa == 0) continue;
                     if (sa == 255) {
-                        d[0] = sb; d[1] = sg; d[2] = sr;
+                        d[0] = sb;
+                        d[1] = sg;
+                        d[2] = sr;
                     } else {
                         int a = sa;
                         d[0] = (BYTE) ((sb * a + d[0] * (255 - a)) / 255);
@@ -748,56 +1049,81 @@ private:
         }
     }
 
+    // ---------------- 循环 ----------------
+    LONGLONG NowHns() const {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        return (now.QuadPart - t0_.QuadPart) * 10000000LL / freq_.QuadPart;
+    }
+
     void VideoLoop() {
         LONGLONG frameHns = 10000000LL / fps_;
         LONGLONG nextTs = 0;
-        LARGE_INTEGER prev{};
-        QueryPerformanceCounter(&prev);
+        int blackRun = 0;
+        bool switchedToGDI = false;
 
         while (running_) {
             if (paused_) {
                 Sleep(10);
                 continue;
             }
-            DXGI_OUTDUPL_FRAME_INFO info = {};
-            IDXGIResource* res = nullptr;
-            HRESULT hr = dup_->AcquireNextFrame(200, &info, &res);
-            if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
-            if (FAILED(hr)) {
-                Log(L"AcquireNextFrame failed %s", HrText(hr).c_str());
-                break;
+            if (backend_ == BACKEND_GDI) {
+                LONGLONG now = NowHns();
+                if (now < nextTs) {
+                    Sleep(2);
+                    continue;
+                }
             }
-            ID3D11Texture2D* tex = nullptr;
-            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**) &tex))) {
-                context_->CopyResource(staging_, tex);
-                tex->Release();
-            }
-            res->Release();
-            UpdateCursor(info);
-            dup_->ReleaseFrame();
-            if (paused_) continue;
-
-            LARGE_INTEGER nowPre;
-            QueryPerformanceCounter(&nowPre);
-            LONGLONG tsPre = (nowPre.QuadPart - t0_.QuadPart) * 10000000LL / freq_.QuadPart;
-            if (tsPre < nextTs) {
-                // 这一帧超过目标帧率，直接不要，省掉一次颜色转换
+            if (!GrabFrame(backend_ == BACKEND_DDA ? 200 : 40)) {
+                // 画面没变化（桌面复制只在有变化时出帧）：隔一段时间补一帧，
+                // 这样视频时长/进度条仍然正确，静止画面也不会出现时间轴断层
+                if (framesWritten_ > 0 && lastVideoTs_ >= 0 && !nv12_.empty()) {
+                    LONGLONG nowTs = NowHns();
+                    if (nowTs - lastVideoTs_ > 20000000LL) {
+                        LONGLONG ts = nowTs;
+                        if (ts > lastVideoTs_) {
+                            WriteSample(videoStream_, nv12_.data(), (DWORD) nv12Size_, ts, frameHns);
+                            lastVideoTs_ = ts;
+                            framesWritten_++;
+                        }
+                    }
+                }
                 continue;
             }
 
-            D3D11_MAPPED_SUBRESOURCE map = {};
-            if (FAILED(context_->Map(staging_, 0, D3D11_MAP_READ, 0, &map))) continue;
-            ComposeCursor((BYTE*) map.pData, (int) map.RowPitch, srcW_, srcH_);
-            BgraToNv12((const BYTE*) map.pData, (int) map.RowPitch, srcW_, srcH_,
-                       nv12_.data(), dstW_, dstH_);
-            context_->Unmap(staging_, 0);
+            LONGLONG tsPre = NowHns();
+            if (tsPre < nextTs - frameHns / 2) {
+                ReleaseFrameBuffer();
+                continue;
+            }
 
-            LARGE_INTEGER now;
-            QueryPerformanceCounter(&now);
-            LONGLONG ts = (now.QuadPart - t0_.QuadPart) * 10000000LL / freq_.QuadPart;
+            // 全黑自动切兼容模式
+            if (!switchedToGDI && backend_ == BACKEND_DDA) {
+                if (FrameLooksBlack()) {
+                    if (++blackRun >= 24) {
+                        Log(L"detected black frames, switching to gdi");
+                        switchedToGDI = true;
+                        if (dup_) {
+                            dup_->Release();
+                            dup_ = nullptr;
+                        }
+                        WCHAR* ge = nullptr;
+                        if (InitGDI(capRect_, ge)) {
+                            backend_ = BACKEND_GDI;
+                            note_ = L"检测到黑屏，已切兼容模式";
+                        } else {
+                            note_ = L"画面全黑：该内容受系统保护，无法录制";
+                        }
+                    }
+                } else {
+                    blackRun = 0;
+                }
+            }
 
-            // 控制帧率：比目标帧间隔短就丢掉这一帧
-            if (ts < nextTs) continue;
+            BgraToNv12(framePtr_, framePitch_, srcW_, srcH_, nv12_.data(), dstW_, dstH_);
+            ReleaseFrameBuffer();
+
+            LONGLONG ts = NowHns();
             if (ts <= lastVideoTs_) ts = lastVideoTs_ + 10000;
             nextTs = ts + frameHns - frameHns / 10;
 
@@ -813,12 +1139,12 @@ private:
     }
 
     void AudioLoop() {
-        const int BLOCK = 960;          // 20ms @48k
+        const int BLOCK = 960;
         std::vector<short> tmp;
         LONGLONG written = 0;
         LONGLONG blockHns = 200000;
-        LONGLONG audioBase_ = -1;
-        ULONGLONG waitStart_ = GetTickCount64();
+        LONGLONG audioBase = -1;
+        ULONGLONG waitStart = GetTickCount64();
 
         while (running_) {
             if (paused_) {
@@ -840,19 +1166,17 @@ private:
                     pending_[i] = (short) (v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
                 }
             }
-            // 积压太多说明我们跟不上，丢掉多余的，保证不越录越滞后
             const size_t maxPending = 48000 * 2 * 3;
             if (pending_.size() > maxPending) {
                 pending_.erase(pending_.begin(), pending_.begin() + (pending_.size() - maxPending));
             }
-            // 音频起点对齐第一帧视频，避免开场就有一百多毫秒的错位
-            if (audioBase_ < 0) {
-                LONGLONG v = firstVideoTs_.load();
-                if (v >= 0) audioBase_ = v;
-                else if (GetTickCount64() - waitStart_ > 300) audioBase_ = 0;
+            if (audioBase < 0) {
+                LONGLONG v = firstVideoTs_;
+                if (v >= 0) audioBase = v;
+                else if (GetTickCount64() - waitStart > 300) audioBase = 0;
             }
-            while (audioBase_ >= 0 && pending_.size() >= (size_t) BLOCK * 2 && running_) {
-                LONGLONG ts = audioBase_ + written * 10000000LL / 48000 + audioSkipHns_;
+            while (audioBase >= 0 && pending_.size() >= (size_t) BLOCK * 2 && running_) {
+                LONGLONG ts = audioBase + written * 10000000LL / 48000 + audioSkipHns_;
                 if (!WriteSample(audioStream_, pending_.data(), BLOCK * 4, ts, blockHns)) break;
                 pending_.erase(pending_.begin(), pending_.begin() + BLOCK * 2);
                 written += BLOCK;
@@ -885,18 +1209,42 @@ private:
         HRESULT hr;
         {
             std::lock_guard<std::mutex> lock(writeMutex_);
-            hr = writer_->WriteSample(stream, sample);
+            hr = writer_ ? writer_->WriteSample(stream, sample) : E_FAIL;
         }
         sample->Release();
         buf->Release();
         return SUCCEEDED(hr);
     }
 
-    void Cleanup() {
-        if (writer_) {
-            writer_->Release();
-            writer_ = nullptr;
+    static bool WriteBmp(const BYTE* bgra, int pitch, int w, int h, const std::wstring& path) {
+        FILE* f = _wfopen(path.c_str(), L"wb");
+        if (!f) return false;
+        BITMAPFILEHEADER fh = {};
+        BITMAPINFOHEADER ih = {};
+        ih.biSize = sizeof(ih);
+        ih.biWidth = w;
+        ih.biHeight = -h;
+        ih.biPlanes = 1;
+        ih.biBitCount = 32;
+        ih.biCompression = BI_RGB;
+        ih.biSizeImage = (DWORD) ((size_t) w * h * 4);
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = sizeof(fh) + sizeof(ih);
+        fh.bfSize = fh.bfOffBits + ih.biSizeImage;
+        fwrite(&fh, sizeof(fh), 1, f);
+        fwrite(&ih, sizeof(ih), 1, f);
+        for (int y = 0; y < h; y++) {
+            const BYTE* row = bgra + (size_t) y * pitch;
+            for (int x = 0; x < w; x++) {
+                BYTE px[4] = {row[x * 4], row[x * 4 + 1], row[x * 4 + 2], 255};
+                fwrite(px, 4, 1, f);
+            }
         }
+        fclose(f);
+        return true;
+    }
+
+    void Cleanup() {
         if (dup_) {
             dup_->Release();
             dup_ = nullptr;
@@ -913,14 +1261,26 @@ private:
             device_->Release();
             device_ = nullptr;
         }
+        if (oldBmp_ && memDc_) SelectObject(memDc_, oldBmp_);
+        oldBmp_ = nullptr;
+        if (dib_) {
+            DeleteObject(dib_);
+            dib_ = nullptr;
+        }
+        if (memDc_) {
+            DeleteDC(memDc_);
+            memDc_ = nullptr;
+        }
+        if (screenDc_) {
+            ReleaseDC(nullptr, screenDc_);
+            screenDc_ = nullptr;
+        }
+        dibBits_ = nullptr;
         delete loop_;
         loop_ = nullptr;
         delete mic_;
         mic_ = nullptr;
-        if (mfStarted_) {
-            MFShutdown();
-            mfStarted_ = false;
-        }
+        backend_ = BACKEND_NONE;
     }
 
     // D3D / DXGI
@@ -928,8 +1288,28 @@ private:
     ID3D11DeviceContext* context_ = nullptr;
     IDXGIOutputDuplication* dup_ = nullptr;
     ID3D11Texture2D* staging_ = nullptr;
+    Backend backend_ = BACKEND_NONE;
+    RECT capRect_ = {};
     int srcW_ = 0, srcH_ = 0;
-    DXGI_FORMAT srcFmt_ = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    // GDI
+    HDC screenDc_ = nullptr;
+    HDC memDc_ = nullptr;
+    HBITMAP dib_ = nullptr;
+    HBITMAP oldBmp_ = nullptr;
+    BYTE* dibBits_ = nullptr;
+
+    // 当前帧
+    BYTE* framePtr_ = nullptr;
+    int framePitch_ = 0;
+    bool mapped_ = false;
+
+    // 光标
+    std::vector<BYTE> cursorShape_;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO cursorInfo_ = {};
+    bool cursorValid_ = false;
+    bool cursorVisible_ = false;
+    POINT cursorPos_ = {0, 0};
 
     // 输出
     IMFSinkWriter* writer_ = nullptr;
@@ -938,228 +1318,741 @@ private:
     std::vector<BYTE> nv12_;
     size_t nv12Size_ = 0;
     std::wstring outPath_;
-    std::atomic<bool> running_{false};
-    std::atomic<bool> paused_{false};
-    std::atomic<long long> framesWritten_{0};
+    std::wstring note_;
+    bool mfStarted_ = false;
 
-    // 鼠标指针：DDA 只给独立位图，需要自己贴回画面
-    std::vector<BYTE> cursorShape_;
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO cursorInfo_ = {};
-    bool cursorValid_ = false;
-    bool cursorVisible_ = false;
-    POINT cursorPos_ = {0, 0};
-    std::mutex writeMutex_;
-    std::thread videoThread_, audioThread_;
-    LARGE_INTEGER t0_{}, freq_{}, pauseStart_{};
-    LONGLONG lastVideoTs_ = -1;
-    std::atomic<long long> firstVideoTs_{-1};
-
-    // 音频
     AudioEndpoint* loop_ = nullptr;
     AudioEndpoint* mic_ = nullptr;
     bool audioOn_ = false;
     bool audioOk_ = false;
-    LONGLONG audioSkipHns_ = 0;
     std::vector<short> pending_;
-    bool mfStarted_ = false;
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> paused_{false};
+    std::atomic<long long> framesWritten_{0};
+    std::atomic<LONGLONG> firstVideoTs_{-1};
+    LONGLONG lastVideoTs_ = -1;
+    LONGLONG audioSkipHns_ = 0;
+    LARGE_INTEGER t0_ = {};
+    LARGE_INTEGER t0Start_ = {};
+    LARGE_INTEGER pauseStart_ = {};
+    LARGE_INTEGER freq_ = {};
+    std::mutex writeMutex_;
+    std::thread videoThread_, audioThread_;
 };
 
-// ------------------------------------------------------------------ 界面
+// ------------------------------------------------------------------ 像素风界面
+
+enum {
+    BTN_NONE = 0,
+    BTN_REC = 1,
+    BTN_PAUSE,
+    BTN_FOLDER,
+    BTN_MIN,
+    BTN_CLOSE,
+    BTN_Q0,
+    BTN_Q1,
+    BTN_Q2,
+    BTN_Q3,
+    BTN_SYS,
+    BTN_MIC,
+    BTN_MON0 = 30,   // 显示器按钮从 30 开始
+    BTN_SNAP = 60
+};
+
+struct HotZone {
+    RECT rc;
+    int id;
+};
 
 static Recorder g_rec;
-static HWND g_hwnd;
-static HWND g_status;
-static HWND g_btnStart, g_btnStop, g_btnPause, g_btnOpen, g_quality, g_sys, g_mic;
-static HFONT g_font;
+static HWND g_hwnd = nullptr;
+static HFONT g_fSmall = nullptr, g_fBody = nullptr, g_fBold = nullptr, g_fBig = nullptr;
+static std::vector<HotZone> g_zones;
+static std::vector<MonitorInfo> g_mons;
+static int g_hover = BTN_NONE;
+static int g_press = BTN_NONE;
 static bool g_recording = false;
+static bool g_paused = false;
+static int g_quality = 1;
+static int g_monitor = 0;
+static bool g_sys = true;
+static bool g_mic = false;
+static std::wstring g_msg;
+static std::wstring g_note;
+static bool g_blink = false;
+static int g_clientW = 520, g_clientH = 400;
 
-static void SetStatus(const wchar_t* text) {
-    SetWindowTextW(g_status, text);
+static int CALLBACK FontEnumProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) {
+    *(bool*) lp = true;
+    return 0;
 }
 
-static void UpdateButtons() {
-    EnableWindow(g_btnStart, !g_recording);
-    EnableWindow(g_btnStop, g_recording);
-    EnableWindow(g_btnPause, g_recording);
-    EnableWindow(g_quality, !g_recording);
-    EnableWindow(g_sys, !g_recording);
-    EnableWindow(g_mic, !g_recording);
+static bool FontExists(const wchar_t* face) {
+    LOGFONTW lf = {};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcsncpy(lf.lfFaceName, face, 31);
+    bool found = false;
+    HDC dc = GetDC(nullptr);
+    EnumFontFamiliesExW(dc, &lf, FontEnumProc, (LPARAM) &found, 0);
+    ReleaseDC(nullptr, dc);
+    return found;
+}
+
+static bool g_hasSimsun = false;
+
+static std::wstring IniPath() { return ExeDir() + L"\\lightrec.ini"; }
+
+static void LoadSettings() {
+    std::wstring ini = IniPath();
+    g_quality = GetPrivateProfileIntW(L"lightrec", L"quality", 1, ini.c_str());
+    g_sys = GetPrivateProfileIntW(L"lightrec", L"sys", 1, ini.c_str()) != 0;
+    g_mic = GetPrivateProfileIntW(L"lightrec", L"mic", 0, ini.c_str()) != 0;
+    g_monitor = GetPrivateProfileIntW(L"lightrec", L"monitor", 0, ini.c_str());
+    if (g_quality < 0 || g_quality >= kQualityCount) g_quality = 1;
+    if (g_monitor < 0) g_monitor = 0;
+}
+
+static void SaveSettings() {
+    std::wstring ini = IniPath();
+    wchar_t buf[16];
+    swprintf(buf, 16, L"%d", g_quality);
+    WritePrivateProfileStringW(L"lightrec", L"quality", buf, ini.c_str());
+    WritePrivateProfileStringW(L"lightrec", L"sys", g_sys ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"lightrec", L"mic", g_mic ? L"1" : L"0", ini.c_str());
+    swprintf(buf, 16, L"%d", g_monitor);
+    WritePrivateProfileStringW(L"lightrec", L"monitor", buf, ini.c_str());
+}
+
+static void MakeFonts() {
+    if (g_fSmall) DeleteObject(g_fSmall);
+    if (g_fBody) DeleteObject(g_fBody);
+    if (g_fBold) DeleteObject(g_fBold);
+    if (g_fBig) DeleteObject(g_fBig);
+    // 宋体在小字号带点阵，最接近像素字；没有就退到雅黑（开抗锯齿保证可读）
+    g_hasSimsun = FontExists(L"宋体");
+    const wchar_t* face = g_hasSimsun ? L"宋体" : L"Microsoft YaHei UI";
+    BYTE quality = g_hasSimsun ? NONANTIALIASED_QUALITY : ANTIALIASED_QUALITY;
+    auto mk = [&](int px, int weight) {
+        return CreateFontW(-MulDiv(px, g_dpi, 96), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, quality,
+                           DEFAULT_PITCH | FF_MODERN, face);
+    };
+    g_fSmall = mk(13, FW_NORMAL);
+    g_fBody = mk(15, FW_NORMAL);
+    g_fBold = mk(16, FW_BOLD);
+    g_fBig = mk(23, FW_BOLD);
+}
+
+static void Fill(HDC dc, RECT r, COLORREF c) {
+    HBRUSH b = CreateSolidBrush(c);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+static void Bevel(HDC dc, RECT r, COLORREF face, COLORREF hi, COLORREF lo, bool pressed, int t = 2) {
+    Fill(dc, r, face);
+    RECT a = r;
+    if (!pressed) {
+        // 上左亮
+        RECT hl = {r.left, r.top, r.right, r.top + t};
+        Fill(dc, hl, hi);
+        RECT vl = {r.left, r.top, r.left + t, r.bottom};
+        Fill(dc, vl, hi);
+        // 下右暗
+        RECT hd = {r.left, r.bottom - t, r.right, r.bottom};
+        Fill(dc, hd, lo);
+        RECT vd = {r.right - t, r.top, r.right, r.bottom};
+        Fill(dc, vd, lo);
+    } else {
+        RECT hl = {r.left, r.top, r.right, r.top + t};
+        Fill(dc, hl, lo);
+        RECT vl = {r.left, r.top, r.left + t, r.bottom};
+        Fill(dc, vl, lo);
+        RECT hd = {r.left, r.bottom - t, r.right, r.bottom};
+        Fill(dc, hd, hi);
+        RECT vd = {r.right - t, r.top, r.right, r.bottom};
+        Fill(dc, vd, hi);
+    }
+    (void) a;
+}
+
+static void Pixel(HDC dc, int x, int y, int w, int h, COLORREF c) {
+    RECT r = {x, y, x + w, y + h};
+    Fill(dc, r, c);
+}
+
+static void TextIn(HDC dc, const wchar_t* s, RECT r, COLORREF color, HFONT f, UINT flags) {
+    HFONT old = (HFONT) SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, s, -1, &r, flags | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+static void AddZone(RECT r, int id) {
+    HotZone z;
+    z.rc = r;
+    z.id = id;
+    g_zones.push_back(z);
+}
+
+static int HitTest(POINT p) {
+    for (size_t i = g_zones.size(); i-- > 0;) {
+        RECT r = g_zones[i].rc;
+        if (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) return g_zones[i].id;
+    }
+    return BTN_NONE;
+}
+
+static void FormatTime(double sec, wchar_t* buf, size_t n) {
+    int s = (int) sec;
+    swprintf(buf, n, L"%02d:%02d", s / 60, s % 60);
+}
+
+static void FormatSize(long long bytes, wchar_t* buf, size_t n) {
+    if (bytes >= 1024LL * 1024 * 1024)
+        swprintf(buf, n, L"%.2f GB", (double) bytes / 1073741824.0);
+    else if (bytes >= 1024 * 1024)
+        swprintf(buf, n, L"%.1f MB", (double) bytes / 1048576.0);
+    else
+        swprintf(buf, n, L"%lld KB", bytes / 1024);
+}
+
+// 实际布局计算（返回窗口高度）
+static int BuildLayout() {
+    g_zones.clear();
+    const int M = S(16);
+    int w = g_clientW;
+    int y = S(44);
+
+    // 标题栏的「最小化 / 关闭」也要能点
+    {
+        int tb = S(44);
+        for (int i = 0; i < 2; i++) {
+            int bx = w - S(64) + i * S(30);
+            RECT r = {bx, 0, bx + S(30), tb};
+            AddZone(r, (i == 0) ? BTN_MIN : BTN_CLOSE);
+        }
+    }
+
+    int statusH = S(66);
+    RECT rcStatus = {M, y, w - M, y + statusH};
+    y += statusH + S(18);
+
+    // 画质标题 + 4 个按钮
+    y += S(20);
+    int gap = S(6);
+    int bw = (w - 2 * M - gap * 3) / 4;
+    for (int i = 0; i < kQualityCount; i++) {
+        RECT r = {M + i * (bw + gap), y, M + i * (bw + gap) + bw, y + S(32)};
+        AddZone(r, BTN_Q0 + i);
+    }
+    y += S(32) + S(14);
+
+    // 声音两个开关
+    RECT rcSys = {M, y, M + S(150), y + S(24)};
+    RECT rcMic = {M + w / 2, y, M + w / 2 + S(150), y + S(24)};
+    AddZone(rcSys, BTN_SYS);
+    AddZone(rcMic, BTN_MIC);
+    y += S(24) + S(16);
+
+    // 主按钮行
+    int h = S(48);
+    RECT rcRec = {M, y, M + S(214), y + h};
+    RECT rcPause = {M + S(214) + S(8), y, M + S(214) + S(8) + S(96), y + h};
+    RECT rcFolder = {M + S(214) + S(8) + S(96) + S(8), y, w - M, y + h};
+    AddZone(rcRec, BTN_REC);
+    AddZone(rcPause, BTN_PAUSE);
+    AddZone(rcFolder, BTN_FOLDER);
+    y += h + S(12);
+
+    // 显示器选择（只有多屏才显示）
+    if (g_mons.size() > 1) {
+        int n = (int) g_mons.size();
+        if (n > 4) n = 4;
+        int mw = (w - 2 * M - gap * (n - 1)) / n;
+        for (int i = 0; i < n; i++) {
+            RECT r = {M + i * (mw + gap), y, M + i * (mw + gap) + mw, y + S(26)};
+            AddZone(r, BTN_MON0 + i);
+        }
+        y += S(26) + S(10);
+    }
+
+    // 消息行
+    y += S(18) + S(10);
+    // 底栏
+    int total = y + S(20) + S(20);
+    return total;
+}
+
+static void DrawUi(HDC dc) {
+    int w = g_clientW, h = g_clientH;
+
+    // 背景 + 点阵
+    Fill(dc, {0, 0, w, h}, C_BG);
+    for (int yy = 0; yy < h; yy += S(8)) {
+        for (int xx = (yy / S(8) % 2) ? S(4) : 0; xx < w; xx += S(8)) {
+            Pixel(dc, xx, yy, 1, 1, C_BG_DOT);
+        }
+    }
+
+    // 外框：像老游戏窗口那样描一圈
+    {
+        RECT fr = {0, 0, w, h};
+        HBRUSH b = CreateSolidBrush(C_LO);
+        FrameRect(dc, &fr, b);
+        DeleteObject(b);
+        RECT fr2 = {1, 1, w - 1, h - 1};
+        HBRUSH b2 = CreateSolidBrush(C_HI);
+        FrameRect(dc, &fr2, b2);
+        DeleteObject(b2);
+    }
+
+    // 标题栏
+    int tb = S(44);
+    Fill(dc, {0, 0, w, tb}, C_PANEL);
+    Pixel(dc, 0, tb - 2, w, 2, C_LO);
+    // 图标：3 个像素方块
+    int ix = S(16), iy = tb / 2 - S(6);
+    Pixel(dc, ix, iy, S(4), S(4), C_RED);
+    Pixel(dc, ix + S(5), iy, S(4), S(4), C_YELLOW);
+    Pixel(dc, ix + S(10), iy, S(4), S(4), C_MINT);
+    RECT rcTitle = {ix + S(20), 0, w - S(70), tb};
+    TextIn(dc, L"轻 录 ｜ LightRec", rcTitle, C_TEXT, g_fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // 窗口按钮
+    for (int i = 0; i < 2; i++) {
+        int id = (i == 0) ? BTN_MIN : BTN_CLOSE;
+        int bx = w - S(64) + i * S(30);
+        RECT r = {bx, 0, bx + S(30), tb};
+        bool hover = (g_hover == id);
+        Fill(dc, r, hover ? (id == BTN_CLOSE ? C_RED : C_PANEL_2) : C_PANEL);
+        if (id == BTN_MIN) {
+            Pixel(dc, bx + S(10), tb / 2 + S(2), S(10), S(2), C_TEXT);
+        } else {
+            Pixel(dc, bx + S(10), tb / 2 - S(4), S(10), S(2), C_TEXT);
+            Pixel(dc, bx + S(10), tb / 2 + S(3), S(10), S(2), C_TEXT);
+        }
+    }
+
+    const int M = S(16);
+    int y = S(44);
+
+    // ---------------- 状态面板
+    RECT rcS = {M, y, w - M, y + S(66)};
+    Fill(dc, rcS, C_LO);
+    RECT rcS2 = {rcS.left + 2, rcS.top + 2, rcS.right - 2, rcS.bottom - 2};
+    Fill(dc, rcS2, C_PANEL);
+    Pixel(dc, rcS2.left, rcS2.top, rcS2.right - rcS2.left, 1, C_HI);
+
+    // LED
+    int lx = rcS2.left + S(14), ly = rcS2.top + S(16);
+    bool on = g_recording && (!g_paused);
+    COLORREF led = C_HI;
+    if (g_recording) led = on ? (g_blink ? C_RED : C_RED_HI) : C_YELLOW;
+    Pixel(dc, lx - S(2), ly - S(2), S(14), S(14), C_LO);
+    Pixel(dc, lx, ly, S(10), S(10), led);
+
+    wchar_t line1[64], line2[160];
+    if (g_recording) {
+        wchar_t tm[16], sz[32];
+        FormatTime(g_rec.ElapsedSeconds(), tm, 16);
+        FormatSize(g_rec.FileBytes(), sz, 32);
+        wcscpy(line1, g_paused ? L"已 暂 停" : L"录 制 中");
+        swprintf(line2, 160, L"%ls · %dx%d · %d fps · %ls", tm, g_rec.OutputWidth(),
+                 g_rec.OutputHeight(), 0, sz);
+        // 用真实 fps 占位
+        swprintf(line2, 160, L"%ls · %dx%d · %ls", tm, g_rec.OutputWidth(),
+                 g_rec.OutputHeight(), sz);
+    } else {
+        swprintf(line1, 64, L"待 机");
+        const MonitorInfo& mi = g_mons[g_monitor < (int) g_mons.size() ? g_monitor : 0];
+        int mw = mi.rc.right - mi.rc.left, mh = mi.rc.bottom - mi.rc.top;
+        swprintf(line2, 160, L"%dx%d · 画质 %ls · 按 F9 开始", mw, mh,
+                 kQualities[g_quality].name);
+    }
+    RECT rcL1 = {lx + S(26), rcS2.top + S(8), rcS2.right - S(12), rcS2.top + S(40)};
+    TextIn(dc, line1, rcL1, g_recording ? C_TEXT : C_DIM, g_fBig, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT rcL2 = {lx + S(28), rcS2.top + S(38), rcS2.right - S(12), rcS2.bottom - S(4)};
+    TextIn(dc, line2, rcL2, C_DIM, g_fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // 兼容模式标
+    if (g_recording && g_rec.IsGDI()) {
+        RECT rcTag = {rcS2.right - S(76), rcS2.top + S(8), rcS2.right - S(8), rcS2.top + S(26)};
+        Fill(dc, rcTag, C_YELLOW);
+        TextIn(dc, L"兼容", rcTag, C_LO, g_fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    y += S(66) + S(18);
+
+    // ---------------- 画质
+    RECT rcQ = {M, y, w - M, y + S(20)};
+    TextIn(dc, L"画 质", rcQ, C_DIM, g_fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += S(20);
+
+    for (int i = 0; i < kQualityCount; i++) {
+        int id = BTN_Q0 + i;
+        RECT r = {0};
+        for (auto& z : g_zones)
+            if (z.id == id) r = z.rc;
+        bool sel = (g_quality == i);
+        bool hover = (g_hover == id) && !g_recording;
+        bool dim = g_recording && !sel;
+        COLORREF face = sel ? C_PANEL_2 : C_PANEL;
+        if (hover && !sel) face = C_PANEL_2;
+        Bevel(dc, r, face, sel ? C_MINT : C_HI, C_LO, g_press == id && g_press != BTN_NONE, S(2));
+        TextIn(dc, kQualities[i].name, r,
+               dim ? RGB(88, 84, 112) : (sel ? C_MINT : C_DIM),
+               sel ? g_fBold : g_fBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += S(32) + S(14);
+
+    // ---------------- 两个开关
+    struct Chk { RECT rc; bool on; const wchar_t* label; int id; };
+    Chk chks[2];
+    chks[0] = {{0}, g_sys, L"系统声音", BTN_SYS};
+    chks[1] = {{0}, g_mic, L"麦克风", BTN_MIC};
+    for (auto& z : g_zones) {
+        if (z.id == BTN_SYS) chks[0].rc = z.rc;
+        if (z.id == BTN_MIC) chks[1].rc = z.rc;
+    }
+    for (auto& c : chks) {
+        RECT box = {c.rc.left, c.rc.top + S(2), c.rc.left + S(20), c.rc.top + S(22)};
+        Fill(dc, box, C_LO);
+        RECT inner = {box.left + 2, box.top + 2, box.right - 2, box.bottom - 2};
+        Fill(dc, inner, c.on ? C_MINT : C_PANEL);
+        if (c.on) {
+            // 像素勾
+            int bx = inner.left, by = inner.top;
+            Pixel(dc, bx + S(2), by + S(8), S(2), S(4), C_LO);
+            Pixel(dc, bx + S(4), by + S(10), S(2), S(4), C_LO);
+            Pixel(dc, bx + S(6), by + S(8), S(2), S(4), C_LO);
+            Pixel(dc, bx + S(8), by + S(4), S(2), S(6), C_LO);
+            Pixel(dc, bx + S(10), by + S(2), S(2), S(4), C_LO);
+        }
+        RECT lbl = {box.right + S(8), c.rc.top, c.rc.right, c.rc.bottom};
+        TextIn(dc, c.label, lbl, g_hover == c.id ? C_TEXT : C_DIM, g_fBody,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += S(24) + S(16);
+
+    // ---------------- 主按钮
+    RECT rcRec = {0}, rcPause = {0}, rcFolder = {0};
+    for (auto& z : g_zones) {
+        if (z.id == BTN_REC) rcRec = z.rc;
+        if (z.id == BTN_PAUSE) rcPause = z.rc;
+        if (z.id == BTN_FOLDER) rcFolder = z.rc;
+    }
+    {
+        bool hov = g_hover == BTN_REC;
+        bool press = g_press == BTN_REC;
+        COLORREF face = g_recording ? C_MINT : C_RED;
+        COLORREF hi = g_recording ? C_MINT_HI : C_RED_HI;
+        COLORREF lo = g_recording ? C_MINT_LO : C_RED_LO;
+        if (hov) face = g_recording ? RGB(96, 240, 208) : RGB(240, 74, 96);
+        Bevel(dc, rcRec, face, hi, lo, press, S(2));
+        int cx = rcRec.left + S(18);
+        int cy = rcRec.top + S(18);
+        if (g_recording) {
+            Pixel(dc, cx, cy, S(12), S(12), C_LO);          // 停止 = 方块
+        } else {                                            // 开始 = 像素三角
+            Pixel(dc, cx, cy, S(3), S(12), C_LO);
+            Pixel(dc, cx + S(3), cy + S(2), S(3), S(8), C_LO);
+            Pixel(dc, cx + S(6), cy + S(4), S(3), S(4), C_LO);
+        }
+        RECT t = {rcRec.left + S(38), rcRec.top, rcRec.right, rcRec.bottom};
+        TextIn(dc, g_recording ? L"停止并保存" : L"开始录制", t, C_LO, g_fBold,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT k = {rcRec.left + S(38), rcRec.top, rcRec.right - S(10), rcRec.bottom};
+        TextIn(dc, L"F9", k, RGB(60, 20, 26), g_fSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+    {
+        bool enabled = g_recording;
+        bool press = g_press == BTN_PAUSE;
+        Bevel(dc, rcPause, enabled ? C_PANEL_2 : C_PANEL, C_HI, C_LO, press, S(2));
+        TextIn(dc, g_paused ? L"继续" : L"暂停", rcPause, enabled ? C_TEXT : RGB(90, 86, 118),
+               g_fBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    {
+        bool press = g_press == BTN_FOLDER;
+        Bevel(dc, rcFolder, C_PANEL_2, C_HI, C_LO, press, S(2));
+        TextIn(dc, L"文件夹", rcFolder, C_TEXT, g_fBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += S(48) + S(12);
+
+    // ---------------- 显示器
+    if (g_mons.size() > 1) {
+        int n = (int) g_mons.size();
+        if (n > 4) n = 4;
+        for (int i = 0; i < n; i++) {
+            RECT r = {0};
+            for (auto& z : g_zones)
+                if (z.id == BTN_MON0 + i) r = z.rc;
+            if (r.right == 0) continue;
+            bool sel = (g_monitor == i);
+            Bevel(dc, r, sel ? C_PANEL_2 : C_PANEL, sel ? C_BLUE : C_HI, C_LO,
+                  g_press == BTN_MON0 + i, S(2));
+            wchar_t buf[64];
+            wchar_t nm[64];
+            wcsncpy(nm, g_mons[i].name.c_str(), 63);
+            nm[63] = 0;
+            swprintf(buf, 64, L"%ls", nm);
+            TextIn(dc, buf, r, sel ? C_BLUE : C_DIM, g_fSmall,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        y += S(26) + S(10);
+    }
+
+    // ---------------- 消息
+    RECT rcMsg = {M, y, w - M, y + S(18)};
+    if (!g_msg.empty()) {
+        TextIn(dc, g_msg.c_str(), rcMsg, C_MINT, g_fSmall,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (!g_note.empty()) {
+        TextIn(dc, g_note.c_str(), rcMsg, C_YELLOW, g_fSmall,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        TextIn(dc, L"提示：游戏用「无边框窗口」模式，全屏独占录不到", rcMsg, RGB(120, 114, 158),
+               g_fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    y += S(18) + S(10);
+
+    // ---------------- 底栏
+    RECT rcFoot = {M, y, w - M, y + S(18)};
+    wchar_t foot[128];
+    swprintf(foot, 128, L"作者 %ls · v%ls · MIT 开源", APP_AUTHOR, APP_VER);
+    TextIn(dc, foot, rcFoot, RGB(96, 92, 128), g_fSmall,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void Paint(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, g_clientW, g_clientH);
+    HBITMAP old = (HBITMAP) SelectObject(mem, bmp);
+    DrawUi(mem);
+    BitBlt(dc, 0, 0, g_clientW, g_clientH, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static void SetMsg(const std::wstring& s) { g_msg = s; }
+
+static void OpenFolder() {
+    wchar_t vids[MAX_PATH];
+    std::wstring dir = ExeDir();
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYVIDEO, nullptr, 0, vids))) {
+        dir = std::wstring(vids) + L"\\轻录";
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+static void StartRecording();
+static void StopRecording();
+
+static void DoCommand(int id) {
+    if (id == BTN_CLOSE) {
+        PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+    } else if (id == BTN_MIN) {
+        ShowWindow(g_hwnd, SW_MINIMIZE);
+    } else if (id == BTN_REC) {
+        if (g_recording) StopRecording();
+        else StartRecording();
+    } else if (id == BTN_PAUSE) {
+        if (g_recording) {
+            bool next = !g_rec.Paused();
+            g_rec.Pause(next);
+            g_paused = next;
+        }
+    } else if (id == BTN_FOLDER) {
+        OpenFolder();
+    } else if (id >= BTN_Q0 && id <= BTN_Q3) {
+        if (!g_recording) g_quality = id - BTN_Q0;
+    } else if (id == BTN_SYS) {
+        if (!g_recording) g_sys = !g_sys;
+    } else if (id == BTN_MIC) {
+        if (!g_recording) g_mic = !g_mic;
+    } else if (id >= BTN_MON0 && id < BTN_MON0 + 16) {
+        if (!g_recording) {
+            int idx = id - BTN_MON0;
+            if (idx < (int) g_mons.size()) g_monitor = idx;
+        }
+    }
+    if (!g_recording) SaveSettings();
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 static void StartRecording() {
     if (g_recording) return;
-    int idx = (int) SendMessageW(g_quality, CB_GETCURSEL, 0, 0);
-    if (idx < 0 || idx >= kQualityCount) idx = 1;
-    bool sys = SendMessageW(g_sys, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    bool mic = SendMessageW(g_mic, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (g_mons.empty()) {
+        SetMsg(L"没有可用屏幕");
+        return;
+    }
+    if (g_monitor >= (int) g_mons.size()) g_monitor = 0;
+    SetMsg(L"正在启动…");
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    UpdateWindow(g_hwnd);
 
-    SetStatus(L"正在启动…");
+    g_msg.clear();
+    g_note.clear();
     std::wstring err;
-    if (!g_rec.Start(kQualities[idx].w, kQualities[idx].h, kQualities[idx].fps, sys, mic, err)) {
-        SetStatus(L"启动失败");
-        MessageBoxW(g_hwnd, err.c_str(), L"轻录 - 启动失败", MB_ICONERROR | MB_OK);
+    const QualityPreset& q = kQualities[g_quality];
+    // 录制时把自己藏起来，画面里不会出现这个窗口
+    typedef BOOL (WINAPI *SetAffinityFn)(HWND, DWORD);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        SetAffinityFn fn = (SetAffinityFn) GetProcAddress(user32, "SetWindowDisplayAffinity");
+        if (fn) fn(g_hwnd, 0x00000011);
+    }
+    if (!g_rec.Start(g_mons[g_monitor].rc, q.w, q.h, q.fps, g_sys, g_mic, err)) {
+        std::wstring msg = L"启动失败：" + err;
+        SetMsg(msg);
+        MessageBoxW(g_hwnd, msg.c_str(), L"轻录", MB_ICONERROR | MB_OK);
+        InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
     g_recording = true;
-    SetWindowTextW(g_btnPause, L"暂停");
-    UpdateButtons();
-    SetTimer(g_hwnd, IDC_TIMER, 1000, nullptr);
+    g_paused = false;
+    g_note = g_rec.Note();
+    if (!g_sys && !g_mic) g_note = L"未开启声音，只录画面";
+    else if (!g_rec.HasAudio()) g_note = L"没有找到可用的音频设备，本次只录画面";
+    SetTimer(g_hwnd, 1, 200, nullptr);
+    SetMsg(L"");
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 static void StopRecording() {
     if (!g_recording) return;
-    KillTimer(g_hwnd, IDC_TIMER);
-    SetStatus(L"正在保存…");
+    KillTimer(g_hwnd, 1);
+    g_recording = false;
+    g_paused = false;
     std::wstring path = g_rec.OutputPath();
     long long frames = g_rec.FramesWritten();
     g_rec.Stop();
-    g_recording = false;
-    UpdateButtons();
-    SetForegroundWindow(g_hwnd);
     wchar_t buf[512];
-    if (frames < 5) {
-        swprintf(buf, 512, L"录制太短（%lld 帧），已丢弃。", frames);
+    if (frames < 3) {
         DeleteFileW(path.c_str());
+        swprintf(buf, 512, L"录制太短（%lld 帧），已丢弃", frames);
     } else {
-        swprintf(buf, 512, L"已保存：%s", path.c_str());
+        swprintf(buf, 512, L"已保存：%ls", path.c_str());
     }
-    SetStatus(buf);
-}
-
-static void OnTimer() {
-    if (!g_recording) return;
-    if (!g_rec.Running()) {
-        // 采集线程异常退出（换分辨率、UAC 弹窗、显卡驱动重置等）
-        StopRecording();
-        MessageBoxW(g_hwnd, L"录制已停止：屏幕状态发生变化或采集被中断。\n已保存的部分不受影响。",
-                    L"轻录", MB_ICONINFORMATION | MB_OK);
-        return;
-    }
-    double sec = (double) g_rec.FramesWritten() / (double) (g_rec.Running() ? 1 : 1);
-    (void) sec;
-    long long frames = g_rec.FramesWritten();
-    wchar_t buf[256];
-    swprintf(buf, 256, L"%s · %dx%d · 已录 %lld 帧",
-             g_rec.Paused() ? L"已暂停" : L"正在录制",
-             g_rec.OutputWidth(), g_rec.OutputHeight(), frames);
-    SetStatus(buf);
+    SetMsg(buf);
+    ShowWindow(g_hwnd, SW_RESTORE);
+    SetForegroundWindow(g_hwnd);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_hwnd = hwnd;
-            g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH, L"Microsoft YaHei UI");
-
-            HWND title = CreateWindowW(L"STATIC", L"轻录 · 极简录屏", WS_CHILD | WS_VISIBLE,
-                                       18, 14, 300, 24, hwnd, nullptr, nullptr, nullptr);
-            SendMessageW(title, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            HWND sub = CreateWindowW(L"STATIC",
-                                     L"原生 API 录制，不占内存、不卡顿，文件小画质高",
-                                     WS_CHILD | WS_VISIBLE, 18, 40, 380, 20, hwnd, nullptr,
-                                     nullptr, nullptr);
-            SendMessageW(sub, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            g_quality = CreateWindowW(L"COMBOBOX", nullptr,
-                                      WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                      18, 70, 384, 200, hwnd, (HMENU) IDC_QUALITY, nullptr,
-                                      nullptr);
-            SendMessageW(g_quality, WM_SETFONT, (WPARAM) g_font, TRUE);
-            for (int i = 0; i < kQualityCount; i++) {
-                SendMessageW(g_quality, CB_ADDSTRING, 0, (LPARAM) kQualities[i].name);
+            g_dpi = 96;
+            HDC dc = GetDC(hwnd);
+            if (dc) {
+                g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
+                ReleaseDC(hwnd, dc);
             }
-            SendMessageW(g_quality, CB_SETCURSEL, 1, 0);
-
-            g_sys = CreateWindowW(L"BUTTON", L"录制系统声音", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                  18, 108, 170, 24, hwnd, (HMENU) IDC_SYS, nullptr, nullptr);
-            SendMessageW(g_sys, WM_SETFONT, (WPARAM) g_font, TRUE);
-            SendMessageW(g_sys, BM_SETCHECK, BST_CHECKED, 0);
-
-            g_mic = CreateWindowW(L"BUTTON", L"同时录麦克风", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                  200, 108, 170, 24, hwnd, (HMENU) IDC_MIC, nullptr, nullptr);
-            SendMessageW(g_mic, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            g_btnStart = CreateWindowW(L"BUTTON", L"开始 (F9)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                       18, 146, 120, 40, hwnd, (HMENU) IDC_START, nullptr, nullptr);
-            SendMessageW(g_btnStart, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            g_btnPause = CreateWindowW(L"BUTTON", L"暂停", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                       144, 146, 120, 40, hwnd, (HMENU) IDC_PAUSE, nullptr, nullptr);
-            SendMessageW(g_btnPause, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            g_btnStop = CreateWindowW(L"BUTTON", L"停止 (F9)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                      270, 146, 132, 40, hwnd, (HMENU) IDC_STOP, nullptr, nullptr);
-            SendMessageW(g_btnStop, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            g_btnOpen = CreateWindowW(L"BUTTON", L"打开录像文件夹", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                      18, 196, 190, 32, hwnd, (HMENU) IDC_OPEN, nullptr, nullptr);
-            SendMessageW(g_btnOpen, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            g_status = CreateWindowW(L"STATIC", L"就绪", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
-                                     18, 238, 384, 40, hwnd, (HMENU) IDC_STATUS, nullptr, nullptr);
-            SendMessageW(g_status, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            HWND hint = CreateWindowW(L"STATIC",
-                                      L"作者：etc  ·  版本 1.0.1  ·  快捷键 F9 开始/停止",
-                                      WS_CHILD | WS_VISIBLE, 18, 284, 384, 20, hwnd, nullptr, nullptr,
-                                      nullptr);
-            SendMessageW(hint, WM_SETFONT, (WPARAM) g_font, TRUE);
-
-            g_recording = false;
-            UpdateButtons();
+            if (g_dpi < 96) g_dpi = 96;
+            MakeFonts();
+            int h = BuildLayout();
+            g_clientH = h;
+            RECT wr = {0, 0, g_clientW, h};
+            AdjustWindowRectEx(&wr, WS_POPUP, FALSE, 0);
+            SetWindowPos(hwnd, nullptr, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
+                         SWP_NOMOVE | SWP_NOZORDER);
+            int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+            SetWindowPos(hwnd, nullptr, (sw - (wr.right - wr.left)) / 2,
+                         (sh - (wr.bottom - wr.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
             RegisterHotKey(hwnd, 1, 0, VK_F9);
-            // 让录制不把本窗口录进去（Win10 2004+）
-            typedef BOOL (WINAPI *SetAffinityFn)(HWND, DWORD);
-            HMODULE user32 = GetModuleHandleW(L"user32.dll");
-            if (user32) {
-                SetAffinityFn fn = (SetAffinityFn) GetProcAddress(user32, "SetWindowDisplayAffinity");
-                if (fn) fn(hwnd, 0x00000011);
+            return 0;
+        }
+        case WM_PAINT:
+            Paint(hwnd);
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_NCHITTEST: {
+            LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
+            POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &p);
+            if (p.y < S(44)) {
+                int id = HitTest(p);
+                if (id == BTN_MIN || id == BTN_CLOSE) return HTCLIENT;
+                return HTCAPTION;
+            }
+            return hit;
+        }
+        case WM_MOUSEMOVE: {
+            POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int id = HitTest(p);
+            if (id != g_hover) {
+                g_hover = id;
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }
-        case WM_COMMAND: {
-            int id = LOWORD(wp);
-            if (id == IDC_START) StartRecording();
-            else if (id == IDC_STOP) StopRecording();
-            else if (id == IDC_PAUSE) {
-                if (g_recording) {
-                    bool next = !g_rec.Paused();
-                    g_rec.Pause(next);
-                    SetWindowTextW(g_btnPause, next ? L"继续" : L"暂停");
-                    OnTimer();
-                }
-            }
-            else if (id == IDC_OPEN) {
-                std::wstring dir = ExeDir();
-                wchar_t vids[MAX_PATH];
-                if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYVIDEO, nullptr, 0, vids))) {
-                    dir = std::wstring(vids) + L"\\轻录";
-                }
-                CreateDirectoryW(dir.c_str(), nullptr);
-                ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        case WM_MOUSELEAVE:
+            if (g_hover != BTN_NONE) {
+                g_hover = BTN_NONE;
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        case WM_LBUTTONDOWN: {
+            POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            g_press = HitTest(p);
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         }
-        case WM_CTLCOLORSTATIC:
-            // 标签透明，跟白色窗口背景融为一体
-            SetBkMode((HDC) lp, TRANSPARENT);
-            SetTextColor((HDC) lp, RGB(32, 32, 32));
-            return (LRESULT) GetStockObject(WHITE_BRUSH);
+        case WM_LBUTTONUP: {
+            POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int id = HitTest(p);
+            int pressed = g_press;
+            g_press = BTN_NONE;
+            ReleaseCapture();
+            if (id != BTN_NONE && id == pressed) DoCommand(id);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                POINT p;
+                GetCursorPos(&p);
+                ScreenToClient(hwnd, &p);
+                if (HitTest(p) != BTN_NONE) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            break;
+        case WM_TIMER:
+            if (wp == 1) {
+                if (!g_rec.Running() && g_recording) {
+                    StopRecording();
+                    MessageBoxW(hwnd, L"录制被系统中断（分辨率变化或锁屏），已保存已录部分。",
+                                L"轻录", MB_ICONINFORMATION | MB_OK);
+                    return 0;
+                }
+                g_blink = !g_blink;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_HOTKEY:
             if (wp == 1) {
                 if (g_recording) StopRecording();
                 else StartRecording();
             }
             return 0;
-        case WM_TIMER:
-            if (wp == IDC_TIMER) OnTimer();
-            return 0;
         case WM_CLOSE:
             if (g_recording) {
-                if (MessageBoxW(hwnd, L"正在录制，确定要停止并保存吗？", L"轻录",
+                if (MessageBoxW(hwnd, L"正在录制，停止并保存吗？", L"轻录",
                                 MB_YESNO | MB_ICONQUESTION) != IDYES) {
                     return 0;
                 }
@@ -1175,26 +2068,86 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
+    // 自检：轻录.exe --snap 输出.bmp
+    if (cmd && wcsstr(cmd, L"--snap")) {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        std::wstring out = L"snap.bmp";
+        const wchar_t* p = wcsstr(cmd, L"--snap");
+        p += 6;
+        while (*p == L' ') p++;
+        if (*p) out = p;
+        auto mons = EnumMonitors();
+        Recorder r;
+        std::wstring err;
+        bool ok = r.SnapOnce(mons[0].rc, out, err);
+        CoUninitialize();
+        return ok ? 0 : 1;
+    }
+
+    // 自检：轻录.exe --selftest（录 3 秒，检查文件是否正常生成）
+    if (cmd && wcsstr(cmd, L"--selftest")) {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        auto mons = EnumMonitors();
+        Recorder r;
+        std::wstring err;
+        wchar_t out[1024];
+        if (!r.Start(mons[0].rc, 0, 0, 30, true, false, err)) {
+            swprintf(out, 1024, L"自检未通过\n\n采集或编码初始化失败：\n%ls\n\n"
+                                L"常见原因：显卡驱动没有 H.264 硬件编码，或系统缺少 Media Foundation。",
+                     err.c_str());
+            MessageBoxW(nullptr, out, L"轻录 自检", MB_ICONERROR | MB_OK);
+            CoUninitialize();
+            return 2;
+        }
+        Sleep(3000);
+        long long frames = r.FramesWritten();
+        std::wstring path = r.OutputPath();
+        r.Stop();
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        long long bytes = 0;
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+            bytes = ((long long) fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        if (frames >= 20 && bytes > 20000) {
+            swprintf(out, 1024, L"自检通过 ✔\n\n3 秒内写入 %lld 帧，文件 %.2f MB\n%ls\n\n"
+                                L"（这段测试视频可以直接播放确认）", frames,
+                     (double) bytes / 1048576.0, path.c_str());
+            MessageBoxW(nullptr, out, L"轻录 自检", MB_ICONINFORMATION | MB_OK);
+            CoUninitialize();
+            return 0;
+        }
+        swprintf(out, 1024, L"自检未通过\n\n3 秒内只写入 %lld 帧，文件 %.2f MB\n%ls\n\n"
+                            L"把 lightrec.log 一起发给我，可以定位原因。", frames,
+                 (double) bytes / 1048576.0, path.c_str());
+        MessageBoxW(nullptr, out, L"轻录 自检", MB_ICONERROR | MB_OK);
+        CoUninitialize();
+        return 1;
+    }
+
     SetProcessDPIAware();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    g_mons = EnumMonitors();
+    LoadSettings();
+    if (g_monitor >= (int) g_mons.size()) g_monitor = 0;
 
-    WNDCLASSW wc = {};
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH) (COLOR_WINDOW + 1);
-    wc.lpszClassName = L"LightRecWnd";
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    RegisterClassW(&wc);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"LightRecPixel";
+    wc.style = CS_DROPSHADOW;
+    wc.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = wc.hIcon;
+    RegisterClassExW(&wc);
 
-    int w = 420, h = 330;
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    HWND hwnd = CreateWindowExW(0, L"LightRecWnd", L"轻录 for Windows", WS_OVERLAPPED | WS_CAPTION |
-                                WS_SYSMENU | WS_MINIMIZEBOX,
-                                (sw - w) / 2, (sh - h) / 2, w, h, nullptr, nullptr, inst, nullptr);
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"LightRecPixel", L"轻录",
+                                WS_POPUP, 0, 0, 520, 400, nullptr, nullptr, inst, nullptr);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
+
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
