@@ -32,6 +32,8 @@
 - **设置记忆**：画质 / 声音 / 屏幕存在同目录的 `lightrec.ini`，下次打开还在
 - **录不到自己**：录制时本程序窗口不会出现在画面里（Win10 2004+）
 - **没有 H.264 也能录**：系统缺少 Media Foundation 编码器（Windows N 版、精简版系统）时，自动改用 GDI+ JPEG + AVI 的兼容模式，画面上会标 `MJPEG`
+- **自己建输出字节流**：某些系统没注册 `file://` 的字节流处理程序，`MFCreateSinkWriterFromURL` 会直接失败（0xC00D3E85）。v1.1.2 先用 `MFCreateFile` 建好句柄再交给 SinkWriter，绕开 URL 解析，能救回一部分机器的 MP4 录制
+- **兼容模式自动降到 30 帧**：JPEG 编码扛不住 1080P60，选中「原画 60」时会自动按 30 帧录，避免掉帧和 CPU 打满
 - **一键自检**：`LightRecPC.exe --selftest` 录 3 秒并告诉你结果
 
 ## 技术实现

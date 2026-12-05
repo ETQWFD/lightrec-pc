@@ -45,7 +45,7 @@ static const CLSID CLSID_MMDeviceEnumerator_L =
 // ------------------------------------------------------------------ 常量
 
 static const wchar_t* APP_NAME = L"轻录";
-static const wchar_t* APP_VER = L"1.1.1";
+static const wchar_t* APP_VER = L"1.1.2";
 static const wchar_t* APP_AUTHOR = L"etc";
 
 // 像素风调色板
@@ -1029,24 +1029,29 @@ private:
     // ---------------- 编码输出 ----------------
     bool OpenOutput(bool sysAudio, bool micAudio, std::wstring& err) {
         outPath_ = MakeOutputPath();
-        std::wstring e1;
-        if (TryOpenOutput(true, sysAudio, micAudio, e1)) return true;
-        Log(L"hw encoder failed (%ls), retry software", e1.c_str());
-        ResetOutput();
-        std::wstring e2;
-        if (TryOpenOutput(false, sysAudio, micAudio, e2)) return true;
-        Log(L"software h264 failed (%ls), fallback to avi/mjpeg", e2.c_str());
-        ResetOutput();
+        std::wstring last;
+        // 先试「自建字节流（绕过 URL 解析）+ 硬件」，再退软件，再退 URL 方式
+        const bool combos[4][2] = {{true, true}, {false, true}, {true, false}, {false, false}};
+        for (int i = 0; i < 4; i++) {
+            std::wstring e;
+            if (TryOpenOutput(combos[i][0], sysAudio, micAudio, combos[i][1], e)) return true;
+            Log(L"mf attempt hw=%d stream=%d failed: %ls", combos[i][0] ? 1 : 0,
+                combos[i][1] ? 1 : 0, e.c_str());
+            last = e;
+            ResetOutput();
+        }
+        Log(L"all mf attempts failed, fallback to avi/mjpeg");
         std::wstring e3;
         if (OpenAviOutput(sysAudio, micAudio, e3)) return true;
         Log(L"avi fallback failed (%ls)", e3.c_str());
-        err = e2.empty() ? e1 : e2;
+        err = last;
         if (!e3.empty()) err += L"；" + e3;
         return false;
     }
 
     // 没有 Media Foundation 编码器时的兜底：GDI+ JPEG + AVI
     bool OpenAviOutput(bool sysAudio, bool micAudio, std::wstring& err) {
+        if (fps_ > 30) fps_ = 30;   // JPEG 编码扛不住 60 帧，自动降到 30 保证流畅
         std::wstring path = outPath_;
         size_t dot = path.rfind(L'.');
         if (dot != std::wstring::npos) path = path.substr(0, dot);
@@ -1091,7 +1096,7 @@ private:
         DeleteFileW(outPath_.c_str());
     }
 
-    bool TryOpenOutput(bool hw, bool sysAudio, bool micAudio, std::wstring& err) {
+    bool TryOpenOutput(bool hw, bool sysAudio, bool micAudio, bool useStream, std::wstring& err) {
         IMFAttributes* attrs = nullptr;
         if (FAILED(MFCreateAttributes(&attrs, 4)) || !attrs) {
             err = L"Media Foundation 不可用";
@@ -1101,10 +1106,25 @@ private:
         if (hw) attrs->SetUINT32(MF_READWRITE_ENABLE_HW_TRANSFORMS_L, TRUE);
 
         IMFSinkWriter* writer = nullptr;
-        HRESULT hr = MFCreateSinkWriterFromURL(outPath_.c_str(), nullptr, attrs, &writer);
+        IMFByteStream* stream = nullptr;
+        HRESULT streamHr = E_FAIL;
+        if (useStream) {
+            // 有些系统没注册 file:// 的字节流处理程序，MFCreateSinkWriterFromURL 会直接失败；
+            // 自己建字节流传进去，就能绕开 URL 解析。
+            streamHr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST,
+                                    MF_FILEFLAGS_NONE, outPath_.c_str(), &stream);
+        }
+        HRESULT hr = MFCreateSinkWriterFromURL(outPath_.c_str(), stream, attrs, &writer);
+        if (stream) {
+            stream->Release();
+            stream = nullptr;
+        }
         attrs->Release();
         if (FAILED(hr)) {
-            err = L"创建编码器失败 " + HrText(hr) + L"（系统没有 H.264 编码器）";
+            Log(L"create writer failed hw=%d stream=%d hr=%ls (streamInit=%ls)", hw ? 1 : 0,
+                useStream ? 1 : 0, HrText(hr).c_str(), HrText(streamHr).c_str());
+            err = L"创建编码器失败 " + HrText(hr);
+            if (hr == (HRESULT) 0xC00D3E85) err += L"（文件输出句柄不可用）";
             return false;
         }
 
