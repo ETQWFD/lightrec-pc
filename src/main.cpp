@@ -21,7 +21,7 @@
 #include <audioclient.h>
 #include <shellapi.h>
 #include <shlobj.h>
-#include <dwmapi.h>
+#include <gdiplus.h>
 
 #include <atomic>
 #include <mutex>
@@ -45,7 +45,7 @@ static const CLSID CLSID_MMDeviceEnumerator_L =
 // ------------------------------------------------------------------ 常量
 
 static const wchar_t* APP_NAME = L"轻录";
-static const wchar_t* APP_VER = L"1.1.0";
+static const wchar_t* APP_VER = L"1.1.1";
 static const wchar_t* APP_AUTHOR = L"etc";
 
 // 像素风调色板
@@ -381,6 +381,344 @@ private:
     double pos_ = 0.0;
 };
 
+
+// ------------------------------------------------------------------ AVI(MJPEG) 兜底
+// 有些系统（Windows N 版、精简版）根本没有 Media Foundation 的 H.264 编码器，
+// 这时候退回 GDI+ 的 JPEG 编码 + AVI 封装，任何 Windows 都能录。
+
+struct AviIdxEntry {
+    DWORD id;
+    DWORD flags;
+    DWORD offset;
+    DWORD size;
+};
+
+static void W32(FILE* f, DWORD v) {
+    BYTE b[4] = {(BYTE) v, (BYTE) (v >> 8), (BYTE) (v >> 16), (BYTE) (v >> 24)};
+    fwrite(b, 1, 4, f);
+}
+static void W16(FILE* f, WORD v) {
+    BYTE b[2] = {(BYTE) v, (BYTE) (v >> 8)};
+    fwrite(b, 1, 2, f);
+}
+static void W4C(FILE* f, const char* c) { fwrite(c, 1, 4, f); }
+
+class JpegEncoder {
+public:
+    bool Init(std::wstring& err) {
+        Gdiplus::GdiplusStartupInput in;
+        if (Gdiplus::GdiplusStartup(&token_, &in, nullptr) != Gdiplus::Ok) {
+            err = L"GDI+ 初始化失败";
+            return false;
+        }
+        UINT num = 0, size = 0;
+        Gdiplus::GetImageEncodersSize(&num, &size);
+        if (size == 0) {
+            err = L"系统没有 JPEG 编码器";
+            return false;
+        }
+        std::vector<BYTE> buf(size);
+        Gdiplus::ImageCodecInfo* codecs = (Gdiplus::ImageCodecInfo*) buf.data();
+        Gdiplus::GetImageEncoders(num, size, codecs);
+        for (UINT i = 0; i < num; i++) {
+            if (wcscmp(codecs[i].MimeType, L"image/jpeg") == 0) {
+                clsid_ = codecs[i].Clsid;
+                ready_ = true;
+                break;
+            }
+        }
+        if (!ready_) {
+            err = L"系统没有 JPEG 编码器";
+            return false;
+        }
+        return true;
+    }
+
+    bool Encode(const BYTE* bgra, int w, int h, int pitch, int quality, std::vector<BYTE>& out) {
+        if (!ready_) return false;
+        Gdiplus::Bitmap bmp(w, h, pitch, PixelFormat32bppRGB, (BYTE*) bgra);
+        if (bmp.GetLastStatus() != Gdiplus::Ok) return false;
+        Gdiplus::EncoderParameters ep;
+        ep.Count = 1;
+        ep.Parameter[0].Guid = Gdiplus::EncoderQuality;
+        ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+        ep.Parameter[0].NumberOfValues = 1;
+        ep.Parameter[0].Value = &quality;
+        IStream* st = nullptr;
+        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &st))) return false;
+        bool ok = bmp.Save(st, &clsid_, &ep) == Gdiplus::Ok;
+        if (ok) {
+            STATSTG stat = {};
+            st->Stat(&stat, STATFLAG_NONAME);
+            out.resize((size_t) stat.cbSize.QuadPart);
+            LARGE_INTEGER z = {};
+            st->Seek(z, STREAM_SEEK_SET, nullptr);
+            ULONG read = 0;
+            st->Read(out.data(), (ULONG) out.size(), &read);
+            ok = (read == out.size());
+        }
+        st->Release();
+        return ok;
+    }
+
+    ~JpegEncoder() {
+        if (token_) Gdiplus::GdiplusShutdown(token_);
+    }
+
+private:
+    ULONG_PTR token_ = 0;
+    CLSID clsid_ = {};
+    bool ready_ = false;
+};
+
+class AviWriter {
+public:
+    bool Open(const std::wstring& path, int w, int h, int fps, bool audio, std::wstring& err) {
+        Close();
+        path_ = path;
+        w_ = w;
+        h_ = h;
+        fps_ = fps > 0 ? fps : 30;
+        audio_ = audio;
+        f_ = _wfopen(path.c_str(), L"wb");
+        if (!f_) {
+            err = L"无法创建 AVI 文件";
+            return false;
+        }
+        idx_.clear();
+        frames_ = 0;
+        audioFrames_ = 0;
+        WriteHeader();
+        return true;
+    }
+
+    bool AddVideo(const BYTE* jpeg, DWORD size) {
+        if (!f_) return false;
+        if (Tell() > 1800LL * 1024 * 1024) {
+            // AVI 1.0 单个文件上限，超了自动分段，不打断录制
+            std::wstring next = path_;
+            int n = 2;
+            size_t dot = next.rfind(L'.');
+            std::wstring base = dot == std::wstring::npos ? next : next.substr(0, dot);
+            wchar_t suf[16];
+            swprintf(suf, 16, L"_%d", n);
+            while (GetFileAttributesW((base + suf + L".avi").c_str()) != INVALID_FILE_ATTRIBUTES && n < 999)
+                n++;
+            next = base + suf + L".avi";
+            Close();
+            std::wstring e2;
+            if (!Open(next, w_, h_, fps_, audio_, e2)) return false;
+        }
+        WriteChunk("00dc", jpeg, size, true);
+        frames_++;
+        return true;
+    }
+
+    bool AddAudio(const BYTE* pcm, DWORD bytes) {
+        if (!f_ || !audio_) return true;
+        if (Tell() > 1800LL * 1024 * 1024) return true;   // 等下一段再写音频
+        WriteChunk("01wb", pcm, bytes, false);
+        audioFrames_ += bytes / 4;
+        return true;
+    }
+
+    void Close() {
+        if (!f_) return;
+        long long idxPos = Tell();
+        W4C(f_, "idx1");
+        W32(f_, (DWORD) (idx_.size() * 16));
+        for (auto& e : idx_) {
+            W32(f_, e.id);
+            W32(f_, e.flags);
+            W32(f_, e.offset);
+            W32(f_, e.size);
+        }
+        long long end = Tell();
+
+        // 补写各段长度
+        Patch32(riffSizePos_, (DWORD) (end - 8));
+        Patch32(moviSizePos_, (DWORD) (idxPos - moviStart_));
+        Patch32(avihFramesPos_, frames_);
+        Patch32(vstrhLenPos_, frames_);
+        if (audio_) Patch32(astrhLenPos_, audioFrames_);
+
+        fclose(f_);
+        f_ = nullptr;
+    }
+
+    bool IsOpen() const { return f_ != nullptr; }
+    int Width() const { return w_; }
+    int Height() const { return h_; }
+    long long VideoFrames() const { return frames_; }
+
+private:
+    long long Tell() { return f_ ? _ftelli64(f_) : 0; }
+
+    void Patch32(long long pos, DWORD v) {
+        if (!f_ || pos <= 0) return;
+        long long cur = _ftelli64(f_);
+        _fseeki64(f_, pos, SEEK_SET);
+        W32(f_, v);
+        _fseeki64(f_, cur, SEEK_SET);
+    }
+
+    void WriteHeader() {
+        long long start = 0;
+        W4C(f_, "RIFF");
+        riffSizePos_ = Tell();
+        W32(f_, 0);
+        W4C(f_, "AVI ");
+
+        // LIST hdrl
+        W4C(f_, "LIST");
+        long long hdrlSizePos = Tell();
+        W32(f_, 0);
+        W4C(f_, "hdrl");
+        long long hdrlStart = Tell() - 4;
+
+        // avih
+        W4C(f_, "avih");
+        W32(f_, 56);
+        long long avihStart = Tell();
+        W32(f_, (DWORD) (1000000 / fps_));      // dwMicroSecPerFrame
+        W32(f_, 0);                             // dwMaxBytesPerSec
+        W32(f_, 0);                             // dwPaddingGranularity
+        W32(f_, 0x10);                          // dwFlags: AVIF_HASINDEX
+        avihFramesPos_ = Tell();
+        W32(f_, 0);                             // dwTotalFrames
+        W32(f_, 0);                             // dwInitialFrames
+        W32(f_, audio_ ? 2 : 1);                // dwStreams
+        W32(f_, 0);                             // dwSuggestedBufferSize
+        W32(f_, (DWORD) w_);                    // dwWidth
+        W32(f_, (DWORD) h_);                    // dwHeight
+        for (int i = 0; i < 4; i++) W32(f_, 0); // reserved
+        (void) avihStart;
+
+        // 视频流
+        W4C(f_, "LIST");
+        long long strlVPos = Tell();
+        W32(f_, 0);
+        long long strlVStart = Tell() - 4;
+        W4C(f_, "strl");
+        W4C(f_, "strh");
+        W32(f_, 56);
+        long long strhVStart = Tell();
+        W4C(f_, "vids");
+        W4C(f_, "MJPG");
+        W32(f_, 0);                             // dwFlags
+        W16(f_, 0);                             // wPriority
+        W16(f_, 0);                             // wLanguage
+        W32(f_, 0);                             // dwInitialFrames
+        W32(f_, 1);                             // dwScale
+        W32(f_, (DWORD) fps_);                  // dwRate
+        W32(f_, 0);                             // dwStart
+        vstrhLenPos_ = Tell();
+        W32(f_, 0);                             // dwLength
+        W32(f_, 0);                             // dwSuggestedBufferSize
+        W32(f_, 0xFFFFFFFF);                    // dwQuality
+        W32(f_, 0);                             // dwSampleSize
+        W16(f_, 0); W16(f_, 0); W16(f_, 0); W16(f_, 0);   // rcFrame
+        (void) strhVStart;
+
+        W4C(f_, "strf");
+        W32(f_, 40);
+        W32(f_, 40);                            // biSize
+        W32(f_, (DWORD) w_);
+        W32(f_, (DWORD) h_);
+        W16(f_, 1);                             // biPlanes
+        W16(f_, 24);                            // biBitCount
+        W4C(f_, "MJPG");                        // biCompression
+        W32(f_, (DWORD) (w_ * h_ * 3));
+        W32(f_, 0); W32(f_, 0); W32(f_, 0); W32(f_, 0);
+
+        long long strlVEnd = Tell();
+        _fseeki64(f_, strlVPos, SEEK_SET);
+        W32(f_, (DWORD) (strlVEnd - strlVStart));
+        _fseeki64(f_, strlVEnd, SEEK_SET);
+
+        // 音频流
+        if (audio_) {
+            W4C(f_, "LIST");
+            long long strlAPos = Tell();
+            W32(f_, 0);
+            long long strlAStart = Tell() - 4;
+            W4C(f_, "strl");
+            W4C(f_, "strh");
+            W32(f_, 56);
+            W4C(f_, "auds");
+            W32(f_, 0);
+            W32(f_, 0);
+            W16(f_, 0);
+            W16(f_, 0);
+            W32(f_, 0);
+            W32(f_, 4);                          // dwScale (block align)
+            W32(f_, 48000 * 4);                  // dwRate
+            W32(f_, 0);
+            astrhLenPos_ = Tell();
+            W32(f_, 0);                          // dwLength (in samples)
+            W32(f_, 0);
+            W32(f_, 0xFFFFFFFF);
+            W32(f_, 4);                          // dwSampleSize
+            W16(f_, 0); W16(f_, 0); W16(f_, 0); W16(f_, 0);
+
+            W4C(f_, "strf");
+            W32(f_, 18);
+            W16(f_, 1);                          // wFormatTag = PCM
+            W16(f_, 2);                          // 声道
+            W32(f_, 48000);
+            W32(f_, 48000 * 4);
+            W16(f_, 4);                          // block align
+            W16(f_, 16);                         // bits
+
+            long long strlAEnd = Tell();
+            _fseeki64(f_, strlAPos, SEEK_SET);
+            W32(f_, (DWORD) (strlAEnd - strlAStart));
+            _fseeki64(f_, strlAEnd, SEEK_SET);
+        }
+
+        long long hdrlEnd = Tell();
+        _fseeki64(f_, hdrlSizePos, SEEK_SET);
+        W32(f_, (DWORD) (hdrlEnd - hdrlStart));
+        _fseeki64(f_, hdrlEnd, SEEK_SET);
+
+        // LIST movi
+        W4C(f_, "LIST");
+        moviSizePos_ = Tell();
+        W32(f_, 0);
+        moviStart_ = Tell();       // 'movi' 开始位置（用于算 chunk 偏移）
+        W4C(f_, "movi");
+        moviDataPos_ = Tell();
+        (void) start;
+    }
+
+    void WriteChunk(const char* id, const BYTE* data, DWORD size, bool video) {
+        long long pos = Tell();
+        W4C(f_, id);
+        W32(f_, size);
+        fwrite(data, 1, size, f_);
+        if (size & 1) {
+            BYTE z = 0;
+            fwrite(&z, 1, 1, f_);
+        }
+        AviIdxEntry e;
+        e.id = ((DWORD) (BYTE) id[0]) | ((DWORD) (BYTE) id[1] << 8) |
+               ((DWORD) (BYTE) id[2] << 16) | ((DWORD) (BYTE) id[3] << 24);
+        e.flags = video ? 0x10 : 0;
+        e.offset = (DWORD) (pos - moviDataPos_);
+        e.size = size;
+        idx_.push_back(e);
+    }
+
+    FILE* f_ = nullptr;
+    std::wstring path_;
+    int w_ = 0, h_ = 0, fps_ = 30;
+    bool audio_ = false;
+    long long riffSizePos_ = 0, moviSizePos_ = 0, moviStart_ = 0, moviDataPos_ = 0;
+    long long avihFramesPos_ = 0, vstrhLenPos_ = 0, astrhLenPos_ = 0;
+    long long frames_ = 0, audioFrames_ = 0;
+    std::vector<AviIdxEntry> idx_;
+};
+
 // ------------------------------------------------------------------ 录制核心
 
 enum Backend { BACKEND_NONE, BACKEND_DDA, BACKEND_GDI };
@@ -471,7 +809,7 @@ public:
         if (videoThread_.joinable()) videoThread_.join();
         if (audioThread_.joinable()) audioThread_.join();
         // 最后一帧补到当前时刻，避免视频比实际录制短
-        if (writer_ && !nv12_.empty() && lastVideoTs_ >= 0 && freq_.QuadPart > 0) {
+        if (!outAvi_ && writer_ && !nv12_.empty() && lastVideoTs_ >= 0 && freq_.QuadPart > 0) {
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             LONGLONG ts = (now.QuadPart - t0_.QuadPart) * 10000000LL / freq_.QuadPart;
@@ -486,6 +824,10 @@ public:
             writer_->Release();
             writer_ = nullptr;
         }
+        if (outAvi_) {
+            avi_.Close();
+            outAvi_ = false;
+        }
         Cleanup();
         framesWritten_ = 0;
         paused_ = false;
@@ -498,6 +840,7 @@ public:
     std::wstring OutputPath() const { return outPath_; }
     std::wstring Note() const { return note_; }
     bool IsGDI() const { return backend_ == BACKEND_GDI; }
+    bool IsAviMode() const { return outAvi_; }
 
     double ElapsedSeconds() const {
         if (!running_) return 0;
@@ -686,13 +1029,53 @@ private:
     // ---------------- 编码输出 ----------------
     bool OpenOutput(bool sysAudio, bool micAudio, std::wstring& err) {
         outPath_ = MakeOutputPath();
-        if (TryOpenOutput(true, sysAudio, micAudio, err)) return true;
-        Log(L"hw encoder failed (%ls), retry software", err.c_str());
+        std::wstring e1;
+        if (TryOpenOutput(true, sysAudio, micAudio, e1)) return true;
+        Log(L"hw encoder failed (%ls), retry software", e1.c_str());
         ResetOutput();
-        std::wstring err2;
-        if (TryOpenOutput(false, sysAudio, micAudio, err2)) return true;
-        if (!err2.empty()) err = err2;
+        std::wstring e2;
+        if (TryOpenOutput(false, sysAudio, micAudio, e2)) return true;
+        Log(L"software h264 failed (%ls), fallback to avi/mjpeg", e2.c_str());
+        ResetOutput();
+        std::wstring e3;
+        if (OpenAviOutput(sysAudio, micAudio, e3)) return true;
+        Log(L"avi fallback failed (%ls)", e3.c_str());
+        err = e2.empty() ? e1 : e2;
+        if (!e3.empty()) err += L"；" + e3;
         return false;
+    }
+
+    // 没有 Media Foundation 编码器时的兜底：GDI+ JPEG + AVI
+    bool OpenAviOutput(bool sysAudio, bool micAudio, std::wstring& err) {
+        std::wstring path = outPath_;
+        size_t dot = path.rfind(L'.');
+        if (dot != std::wstring::npos) path = path.substr(0, dot);
+        path += L".avi";
+        if (!jpg_.Init(err)) return false;
+
+        if (sysAudio) {
+            loop_ = new AudioEndpoint();
+            if (!loop_->Open(true)) {
+                delete loop_;
+                loop_ = nullptr;
+            }
+        }
+        if (micAudio) {
+            mic_ = new AudioEndpoint();
+            if (!mic_->Open(false)) {
+                delete mic_;
+                mic_ = nullptr;
+            }
+        }
+        bool audio = (loop_ != nullptr || mic_ != nullptr);
+        if (!avi_.Open(path, dstW_, dstH_, fps_, audio, err)) return false;
+        outPath_ = path;
+        outAvi_ = true;
+        audioOn_ = audio;
+        audioOk_ = audio;
+        note_ = L"没有可用的 H.264 编码器，已用 MJPEG 兼容模式录制";
+        Log(L"avi start %dx%d@%d file=%ls", dstW_, dstH_, fps_, path.c_str());
+        return true;
     }
 
     void ResetOutput() {
@@ -721,7 +1104,7 @@ private:
         HRESULT hr = MFCreateSinkWriterFromURL(outPath_.c_str(), nullptr, attrs, &writer);
         attrs->Release();
         if (FAILED(hr)) {
-            err = L"创建编码器失败（显卡无 H.264 硬件编码，且系统缺少软件编码器）";
+            err = L"创建编码器失败 " + HrText(hr) + L"（系统没有 H.264 编码器）";
             return false;
         }
 
@@ -1049,6 +1432,27 @@ private:
         }
     }
 
+    const BYTE* OutputBgra(int& pitch) {
+        if (!framePtr_) return nullptr;
+        if (srcW_ == dstW_ && srcH_ == dstH_) {
+            pitch = framePitch_;
+            return framePtr_;
+        }
+        size_t need = (size_t) dstW_ * dstH_ * 4;
+        if (scaleBuf_.size() < need) scaleBuf_.resize(need);
+        for (int y = 0; y < dstH_; y++) {
+            int sy = (int) ((long long) y * srcH_ / dstH_);
+            const BYTE* src = framePtr_ + (size_t) sy * framePitch_;
+            BYTE* dst = scaleBuf_.data() + (size_t) y * dstW_ * 4;
+            for (int x = 0; x < dstW_; x++) {
+                int sx = (int) ((long long) x * srcW_ / dstW_);
+                memcpy(dst + (size_t) x * 4, src + (size_t) sx * 4, 4);
+            }
+        }
+        pitch = dstW_ * 4;
+        return scaleBuf_.data();
+    }
+
     // ---------------- 循环 ----------------
     LONGLONG NowHns() const {
         LARGE_INTEGER now;
@@ -1120,6 +1524,32 @@ private:
                 }
             }
 
+            if (outAvi_) {
+                int pitch = 0;
+                const BYTE* bgra = OutputBgra(pitch);
+                bool ok = bgra && jpg_.Encode(bgra, dstW_, dstH_, pitch, 65, jpegBuf_) &&
+                          avi_.AddVideo(jpegBuf_.data(), (DWORD) jpegBuf_.size());
+                ReleaseFrameBuffer();
+                if (!ok) {
+                    Log(L"jpeg/avi write failed");
+                    break;
+                }
+                LONGLONG tsA = NowHns();
+                lastVideoTs_ = tsA;
+                nextTs = tsA + frameHns - frameHns / 10;
+                framesWritten_++;
+                // AVI 是固定帧率容器：编码慢于目标帧率时补帧，保证播放速度不跑偏
+                long long target = (long long) ((double) tsA * fps_ / 10000000.0);
+                int dup = 0;
+                while (avi_.IsOpen() && avi_.VideoFrames() < target && dup < 6) {
+                    if (!avi_.AddVideo(jpegBuf_.data(), (DWORD) jpegBuf_.size())) break;
+                    framesWritten_++;
+                    dup++;
+                }
+                if (!avi_.IsOpen()) break;
+                continue;
+            }
+
             BgraToNv12(framePtr_, framePitch_, srcW_, srcH_, nv12_.data(), dstW_, dstH_);
             ReleaseFrameBuffer();
 
@@ -1176,8 +1606,12 @@ private:
                 else if (GetTickCount64() - waitStart > 300) audioBase = 0;
             }
             while (audioBase >= 0 && pending_.size() >= (size_t) BLOCK * 2 && running_) {
-                LONGLONG ts = audioBase + written * 10000000LL / 48000 + audioSkipHns_;
-                if (!WriteSample(audioStream_, pending_.data(), BLOCK * 4, ts, blockHns)) break;
+                if (outAvi_) {
+                    if (!avi_.AddAudio((const BYTE*) pending_.data(), BLOCK * 4)) break;
+                } else {
+                    LONGLONG ts = audioBase + written * 10000000LL / 48000 + audioSkipHns_;
+                    if (!WriteSample(audioStream_, pending_.data(), BLOCK * 4, ts, blockHns)) break;
+                }
                 pending_.erase(pending_.begin(), pending_.begin() + BLOCK * 2);
                 written += BLOCK;
             }
@@ -1312,6 +1746,11 @@ private:
     POINT cursorPos_ = {0, 0};
 
     // 输出
+    AviWriter avi_;
+    JpegEncoder jpg_;
+    bool outAvi_ = false;
+    std::vector<BYTE> scaleBuf_;
+    std::vector<BYTE> jpegBuf_;
     IMFSinkWriter* writer_ = nullptr;
     DWORD videoStream_ = 0, audioStream_ = 0;
     int dstW_ = 0, dstH_ = 0, fps_ = 30;
@@ -1678,10 +2117,11 @@ static void DrawUi(HDC dc) {
     TextIn(dc, line2, rcL2, C_DIM, g_fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // 兼容模式标
-    if (g_recording && g_rec.IsGDI()) {
+    if (g_recording && (g_rec.IsGDI() || g_rec.IsAviMode())) {
         RECT rcTag = {rcS2.right - S(76), rcS2.top + S(8), rcS2.right - S(8), rcS2.top + S(26)};
         Fill(dc, rcTag, C_YELLOW);
-        TextIn(dc, L"兼容", rcTag, C_LO, g_fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        TextIn(dc, g_rec.IsAviMode() ? L"MJPEG" : L"兼容", rcTag, C_LO, g_fSmall,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     y += S(66) + S(18);

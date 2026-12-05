@@ -2,7 +2,7 @@
 
 像素风的 Windows 录屏工具：**一个 300 KB 的 exe**，双击就能录，不安装、不带运行库、不写注册表。
 
-作者：**etc** ｜ 版本：1.1.0 ｜ 协议：MIT
+作者：**etc** ｜ 版本：1.1.1 ｜ 协议：MIT
 
 ![界面](docs/screenshot.png)
 
@@ -31,6 +31,7 @@
 - **黑屏自动兜底**：桌面复制拿不到画面（虚拟机、远程桌面、部分播放器）时，自动切到 GDI 兼容模式
 - **设置记忆**：画质 / 声音 / 屏幕存在同目录的 `lightrec.ini`，下次打开还在
 - **录不到自己**：录制时本程序窗口不会出现在画面里（Win10 2004+）
+- **没有 H.264 也能录**：系统缺少 Media Foundation 编码器（Windows N 版、精简版系统）时，自动改用 GDI+ JPEG + AVI 的兼容模式，画面上会标 `MJPEG`
 - **一键自检**：`LightRecPC.exe --selftest` 录 3 秒并告诉你结果
 
 ## 技术实现
@@ -39,6 +40,7 @@
 - **编码**：Media Foundation `IMFSinkWriter`，优先显卡硬件 H.264，失败自动回退软件编码
 - **声音**：WASAPI loopback 抓系统声音、WASAPI capture 抓麦克风，重采样到 48 kHz 立体声混音，AAC 128 kbps
 - **色彩**：BT.601 限定范围（studio swing）转换，白不溢出、黑不抬灰
+- **兜底编码**：没有 MF 编码器时用 GDI+ 编 JPEG、自己封装 AVI（固定帧率、带索引、超 1.8 GB 自动分段），任何 Windows 都能出片
 - **时长**：画面静止时每 2 秒补一帧，停止时补最后一帧，视频时长等于真实录制时长
 - **内存**：全程流式写 MP4，只有一张暂存纹理 + 一个 NV12 缓冲
 
@@ -62,6 +64,15 @@ x86_64-w64-mingw32-g++-posix -std=c++17 -O2 -mwindows -municode -DUNICODE -D_UNI
   -ld3d11 -ldxgi -lmfplat -lmfreadwrite -lmfuuid -lmf -lole32 -loleaut32 -luuid \
   -lshlwapi -lshell32 -lgdi32 -luser32 -s
 ```
+
+## 两种录制模式
+
+| 模式 | 何时用 | 格式 | 体积（1080P30） |
+| --- | --- | --- | --- |
+| H.264（默认） | 系统有 Media Foundation 编码器 | MP4 | 约 3.7 Mbps |
+| MJPEG 兼容 | 系统没有 H.264 编码器 | AVI | 约 13 Mbps |
+
+Windows 10/11 **N 版**或精简版系统会缺 Media Foundation，装一个「媒体功能包」就能恢复 H.264 小体积录制；不装也能录，只是文件大一些。
 
 ## 已知限制
 

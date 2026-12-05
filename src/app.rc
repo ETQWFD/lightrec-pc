@@ -4,8 +4,8 @@
 1 ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,1,0,0
- PRODUCTVERSION 1,1,0,0
+ FILEVERSION 1,1,1,0
+ PRODUCTVERSION 1,1,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "etc"
             VALUE "FileDescription", "轻录 - 像素风录屏"
-            VALUE "FileVersion", "1.1.0"
+            VALUE "FileVersion", "1.1.1"
             VALUE "InternalName", "LightRecPC"
             VALUE "LegalCopyright", "MIT License · 作者 etc"
             VALUE "OriginalFilename", "LightRecPC.exe"
             VALUE "ProductName", "轻录 LightRec for Windows"
-            VALUE "ProductVersion", "1.1.0"
+            VALUE "ProductVersion", "1.1.1"
             VALUE "Comments", "Desktop Duplication / GDI 双后端 + Media Foundation 硬件编码"
         END
     END

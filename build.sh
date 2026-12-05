@@ -6,5 +6,5 @@ x86_64-w64-mingw32-windres -I src --codepage=65001 -i src/app.rc -o build/app.re
 x86_64-w64-mingw32-g++-posix -std=c++17 -O2 -mwindows -municode -DUNICODE -D_UNICODE -static \
   -o build/LightRecPC.exe src/main.cpp build/app.res \
   -ld3d11 -ldxgi -lmfplat -lmfreadwrite -lmfuuid -lmf -lole32 -loleaut32 -luuid \
-  -lshlwapi -lshell32 -lgdi32 -luser32 -s
+  -lshlwapi -lshell32 -lgdi32 -luser32 -lgdiplus -lole32 -s
 ls -lh build/LightRecPC.exe
