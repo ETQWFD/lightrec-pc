@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "etc"
             VALUE "FileDescription", "轻录 - 像素风录屏"
-            VALUE "FileVersion", "1.1.2"
+            VALUE "FileVersion", "1.2.0"
             VALUE "InternalName", "LightRecPC"
             VALUE "LegalCopyright", "MIT License · 作者 etc"
             VALUE "OriginalFilename", "LightRecPC.exe"
             VALUE "ProductName", "轻录 LightRec for Windows"
-            VALUE "ProductVersion", "1.1.2"
+            VALUE "ProductVersion", "1.2.0"
             VALUE "Comments", "Desktop Duplication / GDI 双后端 + Media Foundation 硬件编码"
         END
     END
